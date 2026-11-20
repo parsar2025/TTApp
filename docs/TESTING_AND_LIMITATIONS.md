@@ -4,6 +4,14 @@
 
 The debug APK built with Android SDK 36 and a full JDK 21. APK Signature Scheme v2 verification passed. The APK installed and the stopwatch screen opened on Samsung model SM-S918B running Android 17. All seven JVM tests passed, including local midnight and daylight-saving boundaries. Eight instrumentation tests passed on the same phone, including a stopwatch screen test. Android lint passed with warnings.
 
+## API 36 release rehearsal
+
+The release APK and unsigned AAB built successfully. Bundletool validated the AAB and reported `PAGE_ALIGNMENT_16K`. APK ZIP alignment and 64-bit native ELF segment alignment passed. The Samsung reported a 4 KB page size, so these checks do not cover runtime behavior on a 16 KB device. Debug and release JVM suites each passed seven tests. Android lint passed for both variants with warnings. Eight tests passed on Android 17 using a separate QA install.
+
+On the Samsung, the QA stopwatch recovered after a real process force-stop and a physical reboot. After stopping, the saved task total was unchanged after another force-stop and launch. Pause, Resume, and Stop worked in the notification shade. Start and Stop also worked with notification permission denied.
+
+Remaining device checks include 16 KB runtime, Samsung launcher widget sizing and actions, lock-screen/AOD behavior, and the extended battery profile. The release AAB requires upload signing before a Play submission.
+
 ## Build steps (Windows)
 
 Prerequisites: JDK 17+, Android SDK Platform 36, Android Build Tools 36.0.0 and connectivity to Gradle/Google Maven repositories. Review and accept the Android SDK licenses yourself through Android Studio > SDK Manager (or supported command-line tooling).
@@ -26,16 +34,16 @@ The signed debug APK is at `app/build/outputs/apk/debug/app-debug.apk`. Run `gra
 | Start → Pause → Resume → Stop | Correct interval records; no paused time added | Exact intervals and pause exclusion passed on device; Check Time and Stop passed through the UI |
 | Return to stopped task | New session, lifetime total accumulates | Passed on-device repository test |
 | Start task B while A runs | A's active interval closes; only B accumulates | Passed on-device repository test |
-| Process killed | Tracking anchor persisted | Pending |
-| Reboot | Recover with documented wall-clock fallback | Simulated boot change passed on device; physical reboot pending |
+| Process killed | Tracking anchor persisted | Passed real force-stop on Samsung QA build |
+| Reboot | Recover with documented wall-clock fallback | Simulated boot change and physical Samsung reboot passed |
 | Clock/timezone edit | Monotonic duration within boot, consistent date grouping | Pending |
 | Crossing midnight | Duration assigned across relevant local days | Passed JVM tests for midnight and DST |
 | Edit/delete intervals | Totals update from saved interval records | Pending |
 | Search titles/descriptions/tags | Relevant task rows returned | Pending |
 | JSON backup/restore | Consistent data, protected replacement, paused restored session | Passed active-session export and paused restore on device |
 | CSV export | Rows preserve task, session and interval data | Pending |
-| Widget / notification actions | Buttons apply repository operations, UI refreshes on events | Pending S23 test |
-| Notification permission denied | Core stopwatch still works | Pending |
+| Widget / notification actions | Buttons apply repository operations, UI refreshes on events | Notification shade Pause/Resume/Stop passed; widget and lock screen pending |
+| Notification permission denied | Core stopwatch still works | Start and Stop passed on Samsung QA build |
 | Large history and battery | Acceptable responsiveness, no periodic CPU wakeups | Pending profile |
 
 JVM tests cover time arithmetic and local date boundaries. On-device tests use isolated databases and a controlled clock. They cover exact interval timestamps, paused time exclusion, repeated actions, independent session and task totals, task switching, database reopen, simulated reboot, wall-clock changes, and active-session backup and restore. The stopwatch screen test opens a running task, checks its displayed duration, and verifies that Stop saves the same duration.
