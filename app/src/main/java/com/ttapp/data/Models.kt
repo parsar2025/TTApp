@@ -105,6 +105,8 @@ interface TrackerDao {
     @Query("DELETE FROM sessions WHERE id = :id") suspend fun deleteSession(id: Long)
 
     @Insert suspend fun insertInterval(item: TimeIntervalEntity): Long
+    @Query("SELECT MAX(endedAt) FROM intervals WHERE sessionId = :sessionId")
+    suspend fun lastIntervalEnd(sessionId: Long): Long?
     @Update suspend fun updateInterval(item: TimeIntervalEntity)
     @Query("SELECT * FROM intervals WHERE id = :id") suspend fun interval(id: Long): TimeIntervalEntity?
     @Query("SELECT * FROM intervals WHERE sessionId = :sessionId ORDER BY startedAt DESC")

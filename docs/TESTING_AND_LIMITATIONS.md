@@ -2,7 +2,7 @@
 
 ## Validation snapshot
 
-The debug APK built with Android SDK 36 and a full JDK 21. APK Signature Scheme v2 verification passed. The APK installed and the stopwatch screen opened on Samsung model SM-S918B running Android 17. All seven JVM tests passed, including local midnight and daylight-saving boundaries. Three Room instrumentation tests passed on the same phone. Android lint passed with warnings.
+The debug APK built with Android SDK 36 and a full JDK 21. APK Signature Scheme v2 verification passed. The APK installed and the stopwatch screen opened on Samsung model SM-S918B running Android 17. All seven JVM tests passed, including local midnight and daylight-saving boundaries. Eight instrumentation tests passed on the same phone, including a stopwatch screen test. Android lint passed with warnings.
 
 ## Build steps (Windows)
 
@@ -22,9 +22,9 @@ The signed debug APK is at `app/build/outputs/apk/debug/app-debug.apk`. Run `gra
 
 | Scenario | Expected behavior | Validation |
 | --- | --- | --- |
-| Start → close app → reopen | Recover task and correct elapsed time without background tick | Database reopen passed on device; UI sequence pending |
-| Start → Pause → Resume → Stop | Correct interval records; no paused time added | Repository flow covered on device; UI sequence pending |
-| Return to stopped task | New session, lifetime total accumulates | Pending |
+| Start → close app → reopen | Recover task and correct elapsed time without background tick | Database reopen and screen recovery of a running task passed on device |
+| Start → Pause → Resume → Stop | Correct interval records; no paused time added | Exact intervals and pause exclusion passed on device; Check Time and Stop passed through the UI |
+| Return to stopped task | New session, lifetime total accumulates | Passed on-device repository test |
 | Start task B while A runs | A's active interval closes; only B accumulates | Passed on-device repository test |
 | Process killed | Tracking anchor persisted | Pending |
 | Reboot | Recover with documented wall-clock fallback | Simulated boot change passed on device; physical reboot pending |
@@ -38,7 +38,7 @@ The signed debug APK is at `app/build/outputs/apk/debug/app-debug.apk`. Run `gra
 | Notification permission denied | Core stopwatch still works | Pending |
 | Large history and battery | Acceptable responsiveness, no periodic CPU wakeups | Pending profile |
 
-JVM tests cover time arithmetic and local date boundaries. Room instrumentation tests cover switching between tasks and JSON backup and restore using an isolated database.
+JVM tests cover time arithmetic and local date boundaries. On-device tests use isolated databases and a controlled clock. They cover exact interval timestamps, paused time exclusion, repeated actions, independent session and task totals, task switching, database reopen, simulated reboot, wall-clock changes, and active-session backup and restore. The stopwatch screen test opens a running task, checks its displayed duration, and verifies that Stop saves the same duration.
 
 ## Android and Samsung One UI restrictions
 

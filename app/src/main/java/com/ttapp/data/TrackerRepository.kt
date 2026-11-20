@@ -70,7 +70,12 @@ class TrackerRepository(val db: TrackerDatabase, private val clock: TimeSource) 
             val now = clock.now()
             if (anchor.running) persistInterval(anchor, now)
             anchor.sessionId?.let { id ->
-                dao.session(id)?.let { dao.updateSession(it.copy(endedAt = now.wallMs)) }
+                dao.session(id)?.let { session ->
+                    val lastIntervalEnd = dao.lastIntervalEnd(id) ?: session.startedAt
+                    dao.updateSession(session.copy(
+                        endedAt = maxOf(now.wallMs, session.startedAt, lastIntervalEnd)
+                    ))
+                }
             }
             dao.setTracking(TrackingEntity())
         }
