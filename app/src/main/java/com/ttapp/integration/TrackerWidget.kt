@@ -12,7 +12,6 @@ import android.widget.RemoteViews
 import com.ttapp.MainActivity
 import com.ttapp.R
 import com.ttapp.TTApplication
-import com.ttapp.domain.TimeMath
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -47,8 +46,10 @@ class TrackerWidget : AppWidgetProvider() {
                         else if (state?.taskId != null) repo.start(state.taskId)
                     }
                     ACTION_STOP -> repo.stop()
-                    ACTION_CHECK -> TrackerNotification.showElapsed(context,
-                        TimeMath.format(repo.checkTime().sessionMs))
+                    ACTION_CHECK -> {
+                        TrackerNotification.showElapsed(context)
+                        return@launch
+                    }
                 }
                 refresh(context)
                 TrackerNotification.sync(context)

@@ -51,9 +51,9 @@ JVM tests cover time arithmetic and local date boundaries. On-device tests use i
 ## Android and Samsung One UI restrictions
 
 - Third-party applications cannot assume public APIs for editing Samsung's **native Always-On Display**. TTApp source does not implement direct interactive AOD elements.
-- A notification may be visible on lock screen or AOD depending on the device's security and One UI notification settings; actions may require waking the display or unlocking.
+- Running sessions request Android Live Update promotion. The Galaxy S23 promoted the notification in testing. One UI controls the resulting lock-screen and AOD presentation, including which activity gets the Now Bar slot. A dedicated TTApp Now Bar card was not confirmed on AOD.
 - Android 13+ notification permission is required for optional notifications. Denial must not stop normal task recording.
-- System notification `setTimeoutAfter(3000)` is a request; actual display duration and system styling are implementation dependent.
+- Check Time updates the existing tracking notification and restores its normal status after three seconds. Both updates were verified under the same notification ID on the Galaxy S23.
 - Widget dimensions, action delivery, launch restrictions, and battery optimization behavior need actual device testing.
 - Do not use a battery-intensive full-screen AOD overlay to approximate missing native behavior.
 
