@@ -2,12 +2,7 @@ package com.ttapp.data
 
 import android.content.Context
 import android.net.Uri
-import android.os.SystemClock
-import android.provider.Settings
 import androidx.room.withTransaction
-import com.ttapp.domain.ClockSample
-import com.ttapp.domain.TimeAnchor
-import com.ttapp.domain.TimeMath
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlinx.coroutines.Dispatchers
@@ -28,13 +23,7 @@ object BackupIO {
                 val intervals = dao.allIntervals().toMutableList()
                 val tracking = dao.tracking()
                 if (tracking?.running == true && tracking.taskId != null && tracking.sessionId != null) {
-                    val boot = try {
-                        Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT)
-                    } catch (_: Exception) { -1 }
-                    val duration = TimeMath.elapsedMs(
-                        TimeAnchor(tracking.startWallMs, tracking.startElapsedMs, tracking.startBootId),
-                        ClockSample(System.currentTimeMillis(), SystemClock.elapsedRealtime(), boot)
-                    )
+                    val duration = repo.elapsed(tracking)
                     if (duration > 0) intervals.add(TimeIntervalEntity(
                         taskId = tracking.taskId, sessionId = tracking.sessionId,
                         startedAt = tracking.startWallMs, endedAt = tracking.startWallMs + duration,

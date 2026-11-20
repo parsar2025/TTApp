@@ -2,7 +2,7 @@
 
 ## Validation snapshot
 
-The debug APK built with Android SDK 36 and a full JDK 21. APK Signature Scheme v2 verification passed. The APK installed and the stopwatch screen opened on Samsung model SM-S918B running Android 17. All seven JVM tests passed, including local midnight and daylight-saving boundaries. Two Room instrumentation tests passed on the same phone. Android lint passed with warnings.
+The debug APK built with Android SDK 36 and a full JDK 21. APK Signature Scheme v2 verification passed. The APK installed and the stopwatch screen opened on Samsung model SM-S918B running Android 17. All seven JVM tests passed, including local midnight and daylight-saving boundaries. Three Room instrumentation tests passed on the same phone. Android lint passed with warnings.
 
 ## Build steps (Windows)
 
@@ -22,17 +22,17 @@ The signed debug APK is at `app/build/outputs/apk/debug/app-debug.apk`. Run `gra
 
 | Scenario | Expected behavior | Validation |
 | --- | --- | --- |
-| Start → close app → reopen | Recover task and correct elapsed time without background tick | Pending device test |
+| Start → close app → reopen | Recover task and correct elapsed time without background tick | Database reopen passed on device; UI sequence pending |
 | Start → Pause → Resume → Stop | Correct interval records; no paused time added | Repository flow covered on device; UI sequence pending |
 | Return to stopped task | New session, lifetime total accumulates | Pending |
 | Start task B while A runs | A's active interval closes; only B accumulates | Passed on-device repository test |
 | Process killed | Tracking anchor persisted | Pending |
-| Reboot | Recover with documented wall-clock fallback | Pending |
+| Reboot | Recover with documented wall-clock fallback | Simulated boot change passed on device; physical reboot pending |
 | Clock/timezone edit | Monotonic duration within boot, consistent date grouping | Pending |
 | Crossing midnight | Duration assigned across relevant local days | Passed JVM tests for midnight and DST |
 | Edit/delete intervals | Totals update from saved interval records | Pending |
 | Search titles/descriptions/tags | Relevant task rows returned | Pending |
-| JSON backup/restore | Consistent data, protected replacement, paused restored session | Passed paused-session round trip on device |
+| JSON backup/restore | Consistent data, protected replacement, paused restored session | Passed active-session export and paused restore on device |
 | CSV export | Rows preserve task, session and interval data | Pending |
 | Widget / notification actions | Buttons apply repository operations, UI refreshes on events | Pending S23 test |
 | Notification permission denied | Core stopwatch still works | Pending |
@@ -58,7 +58,7 @@ The monotonic elapsed-time clock is reliable for time intervals in a single boot
 - All core data is stored on device; app automatic cloud backup is disabled.
 - CSV and JSON files become accessible wherever the user saves them with Android's document picker; treat them as personal activity records.
 - Restore **replaces** the existing database's tasks and tracking data, so export a fresh backup first.
-- Restore replaces records in one Room transaction. A paused-session round trip passed on device. Active-session snapshots and malformed backups still need dedicated tests.
+- Restore replaces records in one Room transaction. An active-session snapshot restored as paused on device. Malformed backups still need dedicated tests.
 - Room schema v1 has no published migration path yet; never enable destructive fallback as a shortcut for release.
 
 ## Release definition

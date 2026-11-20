@@ -83,7 +83,7 @@ class TrackerRepository(val db: TrackerDatabase, private val clock: TimeSource) 
         TimeSnapshot(dao.sessionMs(sessionId) + live, dao.taskMs(taskId) + live,
             dao.session(sessionId)?.startedAt)
     }
-    private fun elapsed(anchor: TrackingEntity, now: ClockSample): Long =
+    internal fun elapsed(anchor: TrackingEntity, now: ClockSample = clock.now()): Long =
         TimeMath.elapsedMs(TimeAnchor(anchor.startWallMs, anchor.startElapsedMs, anchor.startBootId), now)
 
     private suspend fun persistInterval(anchor: TrackingEntity, now: ClockSample) {
