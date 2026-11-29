@@ -35,6 +35,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -75,20 +79,12 @@ fun TTApp(repo: TrackerRepository) {
     var query by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var sessionStartMs by remember { mutableStateOf<Long?>(null) }
-    var homeSnapshot by remember { mutableStateOf<Pair<Long, Long>?>(null) }
     val taskId = if (newMode) null else selectedId ?: tracking?.taskId
     val selected = tasks.firstOrNull { it.task.id == taskId }?.task
     val current = tracking?.taskId == taskId && taskId != null
     LaunchedEffect(tracking?.sessionId) {
         sessionStartMs = tracking?.sessionId?.let { repo.dao.session(it)?.startedAt }
     }
-    LaunchedEffect(tab, tracking?.taskId, tracking?.running) {
-        homeSnapshot = if (tab == 1 && tracking?.running == true && tracking?.taskId != null) {
-            val id = tracking!!.taskId!!
-            id to (repo.checkTime().taskMs - repo.dao.taskMs(id)).coerceAtLeast(0)
-        } else null
-    }
-
     LaunchedEffect(selected?.id) {
         if (selected != null) {
             title = selected.title
@@ -226,37 +222,72 @@ fun TTApp(repo: TrackerRepository) {
                     leadingIcon = { Icon(Icons.Rounded.Search, null) },
                     label = { Text("Search title and description") })
                 Spacer(Modifier.height(16.dp))
+                val saved by remember(repo) { repo.dao.intervalsFlow() }
+                    .collectAsStateWithLifecycle(initialValue = emptyList())
+                val live = remember(tracking) {
+                    val state = tracking
+                    if (state?.running == true && state.taskId != null && state.sessionId != null) {
+                        val duration = repo.elapsed(state)
+                        TimeIntervalEntity(taskId = state.taskId, sessionId = state.sessionId,
+                            startedAt = state.startWallMs, endedAt = state.startWallMs + duration,
+                            durationMs = duration)
+                    } else null
+                }
+                val zone = ZoneId.systemDefault()
+                val totals = remember(saved, live, zone) {
+                    val intervals = if (live == null) saved else saved + live
+                    intervals.groupBy { it.taskId }.mapValues { (_, rows) -> dailyWork(rows, zone) }
+                }
+                val matching = tasks.filter { item ->
+                    val tagIds = assignments.filter { it.taskId == item.task.id }.map { it.labelId }.toSet()
+                    item.task.title.contains(query, ignoreCase = true) ||
+                    item.task.description.contains(query, ignoreCase = true) ||
+                    projects.any { it.id == item.task.projectId && it.name.contains(query, ignoreCase = true) } ||
+                    labels.any { it.id in tagIds && it.name.contains(query, ignoreCase = true) }
+                }
+                val dates = matching.flatMap { totals[it.task.id].orEmpty().keys }.distinct().sortedDescending()
+                val dateFormat = DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG)
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(tasks.filter { item ->
-                        val tagIds = assignments.filter { it.taskId == item.task.id }.map { it.labelId }.toSet()
-                        item.task.title.contains(query, ignoreCase = true) ||
-                        item.task.description.contains(query, ignoreCase = true) ||
-                        projects.any { it.id == item.task.projectId && it.name.contains(query, ignoreCase = true) } ||
-                        labels.any { it.id in tagIds && it.name.contains(query, ignoreCase = true) }
-                    }, key = { it.task.id }) { item ->
-                        Surface(shape = RoundedCornerShape(18.dp), color = Graphite,
-                            border = BorderStroke(1.dp, Cyan.copy(alpha = .1f)),
-                            modifier = Modifier.fillMaxWidth().clickable {
-                                selectedId = item.task.id
-                                newMode = false
-                                tab = 0
-                            }) {
-                            Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(item.task.title, fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    if (item.task.description.isNotBlank())
-                                        Text(item.task.description, color = Muted, maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis)
-                                }
-                                Spacer(Modifier.width(12.dp))
-                                Column(horizontalAlignment = Alignment.End) {
-                                    Text(TimeMath.format(item.totalMs +
-                                        if (homeSnapshot?.first == item.task.id) homeSnapshot!!.second else 0),
-                                        color = Cyan)
-                                    IconButton(onClick = { historyId = item.task.id },
-                                        modifier = Modifier.size(40.dp)) {
-                                        Icon(Icons.Rounded.History, "Session history", tint = Muted)
+                    val groups: List<LocalDate?> = dates + listOf(null)
+                    groups.forEach { day ->
+                        val rows = matching.filter { item ->
+                            val days = totals[item.task.id].orEmpty()
+                            if (day == null) days.isEmpty() else day in days
+                        }
+                        if (rows.isNotEmpty()) item {
+                            Text(day?.format(dateFormat) ?: "No recorded time",
+                                style = MaterialTheme.typography.titleMedium)
+                        }
+                        items(rows, key = { "$day-${it.task.id}" }) { item ->
+                            val work = totals[item.task.id]?.get(day)
+                            Surface(shape = RoundedCornerShape(18.dp), color = Graphite,
+                                border = BorderStroke(1.dp, Cyan.copy(alpha = .1f)),
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    selectedId = item.task.id
+                                    newMode = false
+                                    tab = 0
+                                }) {
+                                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f)) {
+                                        Text(item.task.title, fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        if (work != null) {
+                                            val format = DateFormat.getTimeInstance(DateFormat.SHORT)
+                                            Text(format.format(Date(work.firstStart)) + " – " +
+                                                format.format(Date(work.lastEnd)), color = Muted)
+                                        }
+                                        if (item.task.description.isNotBlank())
+                                            Text(item.task.description, color = Muted, maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis)
+                                    }
+                                    Spacer(Modifier.width(12.dp))
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        Text(TimeMath.format(work?.duration ?: 0L),
+                                            color = Cyan)
+                                        IconButton(onClick = { historyId = item.task.id },
+                                            modifier = Modifier.size(40.dp)) {
+                                            Icon(Icons.Rounded.History, "Session history", tint = Muted)
+                                        }
                                     }
                                 }
                             }

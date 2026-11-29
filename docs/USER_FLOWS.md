@@ -42,7 +42,7 @@ stateDiagram-v2
 - **Pause** closes the accumulating interval and leaves the current session open.
 - **Resume** begins a new interval in that same open session.
 - **Stop** closes the current session and clears the active tracking anchor. It **does not** delete or complete the task.
-- **Restart a stopped task** creates another session contributing to its lifetime total.
+- **Restart a stopped task** creates another session. Home lists each activity under the local dates it was tracked, with the first and last tracked times and the duration worked that day. Paused time is excluded. Sessions crossing midnight contribute to both dates.
 - **Start a different task** closes the previously running interval, switches the one active anchor, and opens or reuses a session for the new task. The previous task's session may remain open as paused in the current data model; review this behavior if changing switch semantics.
 
 ### Duration interpretation

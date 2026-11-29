@@ -26,8 +26,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /** Split time at midnight in local time, rather than assigning all time to start date. */
-fun perDay(intervals: List<TimeIntervalEntity>, zone: ZoneId): Map<LocalDate, Long> {
-    val days = sortedMapOf<LocalDate, Long>()
+data class DailyWork(val duration: Long, val firstStart: Long, val lastEnd: Long)
+
+fun perDay(intervals: List<TimeIntervalEntity>, zone: ZoneId): Map<LocalDate, Long> =
+    dailyWork(intervals, zone).mapValues { it.value.duration }
+
+fun dailyWork(intervals: List<TimeIntervalEntity>, zone: ZoneId): Map<LocalDate, DailyWork> {
+    val days = sortedMapOf<LocalDate, DailyWork>()
     for (item in intervals) {
         var pos = item.startedAt
         while (pos < item.endedAt) {
@@ -35,7 +40,9 @@ fun perDay(intervals: List<TimeIntervalEntity>, zone: ZoneId): Map<LocalDate, Lo
             val next = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
             val end = minOf(next, item.endedAt)
             if (end <= pos) break
-            days[date] = (days[date] ?: 0) + (end - pos)
+            val earlier = days[date]
+            days[date] = DailyWork((earlier?.duration ?: 0) + (end - pos),
+                minOf(earlier?.firstStart ?: pos, pos), maxOf(earlier?.lastEnd ?: end, end))
             pos = end
         }
     }

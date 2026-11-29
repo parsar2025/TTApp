@@ -46,7 +46,7 @@ fun HistoryScreen(repo: TrackerRepository, taskId: Long, onBack: () -> Unit) {
                     Column(Modifier.padding(16.dp)) {
                         Text(DateFormat.getDateTimeInstance().format(Date(session.startedAt)))
                         Text(if (session.endedAt == null) "Open session" else "Ended " +
-                            DateFormat.getTimeInstance().format(Date(session.endedAt)),
+                            DateFormat.getDateTimeInstance().format(Date(session.endedAt)),
                             color = Cyan)
                         if (isExpanded) {
                             Spacer(Modifier.height(8.dp))

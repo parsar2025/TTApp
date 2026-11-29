@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import com.ttapp.R
 import com.ttapp.MainActivity
 import com.ttapp.TTApplication
 import com.ttapp.domain.TimeMath
@@ -16,8 +17,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.text.DateFormat
-import java.util.Date
 
 object TrackerNotification {
     const val CHANNEL = "tracking_state"
@@ -70,24 +69,25 @@ object TrackerNotification {
             return
         }
         val title = repo.dao.task(state.taskId)?.title ?: "Time tracking"
-        val sessionStart = state.sessionId?.let { repo.dao.session(it)?.startedAt }
-        val detail = if (state.running) "Started " +
-            DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(sessionStart ?: state.startWallMs))
-        else "Paused"
-        val text = if (revealElapsed) "Elapsed " + TimeMath.format(repo.checkTime().sessionMs)
-        else detail
+        val elapsed = repo.checkTime().sessionMs
+        val text = if (revealElapsed || !state.running) "Elapsed " + TimeMath.format(elapsed)
+        else "Running"
         val open = PendingIntent.getActivity(context, 0,
             Intent(context, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val notification = NotificationCompat.Builder(context, CHANNEL)
-            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setSmallIcon(R.drawable.ic_tracking)
+            .setColor(0xff00d9e8.toInt())
             .setContentTitle(title).setContentText(text)
+            .setWhen(System.currentTimeMillis() - elapsed)
+            .setShowWhen(state.running)
+            .setUsesChronometer(state.running)
             .setContentIntent(open)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setCategory(Notification.CATEGORY_STOPWATCH)
             .setOnlyAlertOnce(true)
             .setOngoing(state.running)
             .setRequestPromotedOngoing(state.running)
-            .setShortCriticalText(if (state.running) "Running" else null)
             .addAction(0, if (state.running) "Pause" else "Resume",
                 TrackerWidget.pending(context, TrackerWidget.ACTION_TOGGLE, 1))
             .addAction(0, "Check Time",
