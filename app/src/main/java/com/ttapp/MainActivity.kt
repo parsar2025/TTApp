@@ -27,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ttapp.data.*
 import com.ttapp.domain.TimeMath
@@ -45,6 +46,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val repository = (application as TTApplication).repository
         setContent { TTTheme { TTApp(repository) } }
+        lifecycleScope.launch { TrackerNotification.sync(this@MainActivity) }
     }
 }
 
@@ -234,9 +236,15 @@ fun TTApp(repo: TrackerRepository) {
                     } else null
                 }
                 val zone = ZoneId.systemDefault()
-                val totals = remember(saved, live, zone) {
+                val sessionsByTask = remember(saved, live, zone) {
                     val intervals = if (live == null) saved else saved + live
-                    intervals.groupBy { it.taskId }.mapValues { (_, rows) -> dailyWork(rows, zone) }
+                    intervals.groupBy { it.taskId }.mapValues { (_, rows) ->
+                        rows.groupBy { it.sessionId }.flatMap { (sessionId, intervals) ->
+                            dailyWork(intervals, zone).map { (date, work) ->
+                                date to (sessionId to work)
+                            }
+                        }.groupBy({ it.first }, { it.second })
+                    }
                 }
                 val matching = tasks.filter { item ->
                     val tagIds = assignments.filter { it.taskId == item.task.id }.map { it.labelId }.toSet()
@@ -245,13 +253,13 @@ fun TTApp(repo: TrackerRepository) {
                     projects.any { it.id == item.task.projectId && it.name.contains(query, ignoreCase = true) } ||
                     labels.any { it.id in tagIds && it.name.contains(query, ignoreCase = true) }
                 }
-                val dates = matching.flatMap { totals[it.task.id].orEmpty().keys }.distinct().sortedDescending()
+                val dates = matching.flatMap { sessionsByTask[it.task.id].orEmpty().keys }.distinct().sortedDescending()
                 val dateFormat = DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG)
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     val groups: List<LocalDate?> = dates + listOf(null)
                     groups.forEach { day ->
                         val rows = matching.filter { item ->
-                            val days = totals[item.task.id].orEmpty()
+                            val days = sessionsByTask[item.task.id].orEmpty()
                             if (day == null) days.isEmpty() else day in days
                         }
                         if (rows.isNotEmpty()) item {
@@ -259,34 +267,35 @@ fun TTApp(repo: TrackerRepository) {
                                 style = MaterialTheme.typography.titleMedium)
                         }
                         items(rows, key = { "$day-${it.task.id}" }) { item ->
-                            val work = totals[item.task.id]?.get(day)
+                            val sessions = sessionsByTask[item.task.id]?.get(day).orEmpty()
                             Surface(shape = RoundedCornerShape(18.dp), color = Graphite,
-                                border = BorderStroke(1.dp, Cyan.copy(alpha = .1f)),
+                                border = BorderStroke(1.dp, Cyan.copy(alpha = .75f)),
                                 modifier = Modifier.fillMaxWidth().clickable {
                                     selectedId = item.task.id
                                     newMode = false
                                     tab = 0
                                 }) {
-                                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Column(Modifier.weight(1f)) {
-                                        Text(item.task.title, fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        if (work != null) {
-                                            val format = DateFormat.getTimeInstance(DateFormat.SHORT)
-                                            Text(format.format(Date(work.firstStart)) + " – " +
-                                                format.format(Date(work.lastEnd)), color = Muted)
-                                        }
-                                        if (item.task.description.isNotBlank())
-                                            Text(item.task.description, color = Muted, maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis)
-                                    }
-                                    Spacer(Modifier.width(12.dp))
-                                    Column(horizontalAlignment = Alignment.End) {
-                                        Text(TimeMath.format(work?.duration ?: 0L),
-                                            color = Cyan)
-                                        IconButton(onClick = { historyId = item.task.id },
-                                            modifier = Modifier.size(40.dp)) {
+                                Column(Modifier.padding(16.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(item.task.title, modifier = Modifier.weight(1f),
+                                            fontWeight = FontWeight.SemiBold)
+                                        IconButton(onClick = { historyId = item.task.id }) {
                                             Icon(Icons.Rounded.History, "Session history", tint = Muted)
+                                        }
+                                    }
+                                    if (item.task.description.isNotBlank()) {
+                                        Text(item.task.description, color = Muted)
+                                    }
+                                    val format = DateFormat.getTimeInstance(DateFormat.SHORT)
+                                    sessions.sortedBy { it.second.firstStart }.forEach { (sessionId, work) ->
+                                        HorizontalDivider(color = Cyan.copy(alpha = .2f))
+                                        val running = live?.sessionId == sessionId && day == LocalDate.now(zone)
+                                        val end = if (running) "running" else format.format(Date(work.lastEnd))
+                                        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically) {
+                                            Text(format.format(Date(work.firstStart)) + " to " + end,
+                                                modifier = Modifier.weight(1f), color = Muted)
+                                            Text(TimeMath.format(work.duration), color = Cyan)
                                         }
                                     }
                                 }

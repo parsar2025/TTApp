@@ -42,7 +42,7 @@ stateDiagram-v2
 - **Pause** closes the accumulating interval and leaves the current session open.
 - **Resume** begins a new interval in that same open session.
 - **Stop** closes the current session and clears the active tracking anchor. It **does not** delete or complete the task.
-- **Restart a stopped task** creates another session. Home lists each activity under the local dates it was tracked, with the first and last tracked times and the duration worked that day. Paused time is excluded. Sessions crossing midnight contribute to both dates.
+- **Restart a stopped task** creates another session. Home lists each activity under the local dates it was tracked, with one row per session inside the activity box. Each row shows its tracked time range and duration for that date. Paused time is excluded. Sessions crossing midnight contribute to both dates.
 - **Start a different task** closes the previously running interval, switches the one active anchor, and opens or reuses a session for the new task. The previous task's session may remain open as paused in the current data model; review this behavior if changing switch semantics.
 
 ### Duration interpretation
@@ -85,7 +85,7 @@ For **Restore**, choose a JSON backup and confirm that existing local task data 
 
 - Home-screen `RemoteViews` widget: current task title, start time/status, tap to open app; pause/resume, check and stop shortcuts when a task is selected.
 - Optional notification: task title and start time/status; pause/resume, check and stop actions.
-- **Check** computes duration on demand and posts a short-lived elapsed-time notification; no ticking chronometer.
+- **Check** computes duration on demand and shows it briefly on the existing notification. The card normally shows Running or Paused.
 - Display on Samsung AOD, lock screen, and interaction before unlock **depends on platform policies/settings**. Do not promise interactive AOD controls on the S23 without device validation.
 
 ## Reliability / edge cases

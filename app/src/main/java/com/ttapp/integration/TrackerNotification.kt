@@ -69,9 +69,11 @@ object TrackerNotification {
             return
         }
         val title = repo.dao.task(state.taskId)?.title ?: "Time tracking"
-        val elapsed = repo.checkTime().sessionMs
-        val text = if (revealElapsed || !state.running) "Elapsed " + TimeMath.format(elapsed)
-        else "Running"
+        val text = when {
+            revealElapsed -> "Elapsed " + TimeMath.format(repo.checkTime().sessionMs)
+            state.running -> "Running"
+            else -> "Paused"
+        }
         val open = PendingIntent.getActivity(context, 0,
             Intent(context, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
@@ -79,9 +81,7 @@ object TrackerNotification {
             .setSmallIcon(R.drawable.ic_tracking)
             .setColor(0xff00d9e8.toInt())
             .setContentTitle(title).setContentText(text)
-            .setWhen(System.currentTimeMillis() - elapsed)
-            .setShowWhen(state.running)
-            .setUsesChronometer(state.running)
+            .setShowWhen(false)
             .setContentIntent(open)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setCategory(Notification.CATEGORY_STOPWATCH)

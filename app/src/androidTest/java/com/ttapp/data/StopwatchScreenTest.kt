@@ -74,8 +74,8 @@ class StopwatchScreenTest {
             })
             runBlocking {
                 val task = repo.create("Reading papers")
-                for ((day, hours) in listOf(2, 3).withIndex()) {
-                    val start = morning.plusDays(day.toLong()).toInstant().toEpochMilli()
+                for ((day, hour, hours) in listOf(Triple(0, 0, 2), Triple(0, 6, 1), Triple(1, 0, 3))) {
+                    val start = morning.plusDays(day.toLong()).plusHours(hour.toLong()).toInstant().toEpochMilli()
                     sample = ClockSample(start, 1000L + day * 86_400_000L, 1)
                     repo.start(task)
                     val duration = hours * 3_600_000L
@@ -87,6 +87,7 @@ class StopwatchScreenTest {
             compose.onNodeWithText("Home").performClick()
             waitForText("03:00:00")
             waitForText("02:00:00")
+            waitForText("01:00:00")
             assertEquals(2, compose.onAllNodesWithText("Reading papers").fetchSemanticsNodes().size)
             assertEquals(0, compose.onAllNodesWithText("05:00:00").fetchSemanticsNodes().size)
         } finally {
