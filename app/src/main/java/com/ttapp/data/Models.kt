@@ -100,6 +100,12 @@ interface TrackerDao {
     suspend fun openSession(taskId: Long): WorkSessionEntity?
     @Query("SELECT * FROM sessions WHERE taskId = :taskId ORDER BY startedAt DESC")
     fun sessions(taskId: Long): Flow<List<WorkSessionEntity>>
+    @Query("SELECT * FROM sessions WHERE taskId = :taskId ORDER BY startedAt DESC")
+    suspend fun sessionsForTask(taskId: Long): List<WorkSessionEntity>
+    @Query("SELECT COUNT(*) FROM sessions WHERE taskId = :taskId")
+    suspend fun sessionCountForTask(taskId: Long): Int
+    @Query("UPDATE sessions SET taskId = :targetTaskId WHERE taskId = :sourceTaskId")
+    suspend fun reassignSessions(sourceTaskId: Long, targetTaskId: Long)
     @Query("SELECT * FROM sessions ORDER BY startedAt DESC")
     suspend fun allSessions(): List<WorkSessionEntity>
     @Query("DELETE FROM sessions WHERE id = :id") suspend fun deleteSession(id: Long)
@@ -111,6 +117,12 @@ interface TrackerDao {
     @Query("SELECT * FROM intervals WHERE id = :id") suspend fun interval(id: Long): TimeIntervalEntity?
     @Query("SELECT * FROM intervals WHERE sessionId = :sessionId ORDER BY startedAt DESC")
     fun intervals(sessionId: Long): Flow<List<TimeIntervalEntity>>
+    @Query("SELECT * FROM intervals WHERE sessionId = :sessionId ORDER BY startedAt ASC")
+    suspend fun intervalsForSession(sessionId: Long): List<TimeIntervalEntity>
+    @Query("SELECT * FROM intervals WHERE taskId = :taskId ORDER BY startedAt ASC")
+    suspend fun intervalsForTask(taskId: Long): List<TimeIntervalEntity>
+    @Query("UPDATE intervals SET taskId = :targetTaskId WHERE taskId = :sourceTaskId")
+    suspend fun reassignIntervals(sourceTaskId: Long, targetTaskId: Long)
     @Query("SELECT * FROM intervals ORDER BY startedAt ASC") suspend fun allIntervals(): List<TimeIntervalEntity>
     @Query("SELECT * FROM intervals ORDER BY startedAt ASC") fun intervalsFlow(): Flow<List<TimeIntervalEntity>>
     @Query("DELETE FROM intervals WHERE id = :id") suspend fun deleteInterval(id: Long)
@@ -132,6 +144,7 @@ interface TrackerDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun addLabel(item: TaskLabelEntity)
     @Query("SELECT * FROM task_labels") fun taskLabels(): Flow<List<TaskLabelEntity>>
     @Query("SELECT * FROM task_labels") suspend fun allTaskLabels(): List<TaskLabelEntity>
+    @Query("SELECT labelId FROM task_labels WHERE taskId = :taskId") suspend fun labelIdsForTask(taskId: Long): List<Long>
     @Query("DELETE FROM task_labels WHERE taskId = :taskId AND labelId = :labelId")
     suspend fun removeLabel(taskId: Long, labelId: Long)
     @Query("SELECT * FROM projects WHERE id = :id") suspend fun project(id: Long): ProjectEntity?

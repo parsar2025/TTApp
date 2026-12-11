@@ -5,10 +5,14 @@ import android.os.SystemClock
 import android.provider.Settings
 import androidx.room.withTransaction
 import com.ttapp.domain.ClockSample
+import com.ttapp.domain.MIN_TRACKED_DURATION_MS
 import com.ttapp.domain.TimeAnchor
 import com.ttapp.domain.TimeMath
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 
 interface TimeSource { fun now(): ClockSample }
 class AndroidTimeSource(private val context: Context) : TimeSource {
@@ -21,7 +25,11 @@ class AndroidTimeSource(private val context: Context) : TimeSource {
 data class TimeSnapshot(val sessionMs: Long, val taskMs: Long, val sessionStartMs: Long?)
 data class TaskListItem(val task: TaskEntity, val totalMs: Long)
 
-class TrackerRepository(val db: TrackerDatabase, private val clock: TimeSource) {
+class TrackerRepository(
+    val db: TrackerDatabase,
+    private val clock: TimeSource,
+    val minSessionDurationMs: Long = MIN_TRACKED_DURATION_MS
+) {
     val dao = db.dao()
     val tracking: Flow<TrackingEntity?> = dao.trackingFlow()
     val tasks: Flow<List<TaskListItem>> = combine(dao.tasks(), dao.totals()) { tasks, totals ->
@@ -40,6 +48,15 @@ class TrackerRepository(val db: TrackerDatabase, private val clock: TimeSource) 
             val old = dao.task(taskId) ?: return@withTransaction
             dao.updateTask(old.copy(title = title.trim(), description = description.trim(),
                 projectId = projectId, updatedAt = clock.now().wallMs))
+        }
+    }
+    /** Updates only description so an existing task's title remains locked across history. */
+    suspend fun updateTaskDescription(taskId: Long, description: String) {
+        db.withTransaction {
+            val old = dao.task(taskId) ?: return@withTransaction
+            val trimmed = description.trim()
+            if (old.description == trimmed) return@withTransaction
+            dao.updateTask(old.copy(description = trimmed, updatedAt = clock.now().wallMs))
         }
     }
     suspend fun start(taskId: Long) {
@@ -64,12 +81,23 @@ class TrackerRepository(val db: TrackerDatabase, private val clock: TimeSource) 
             dao.setTracking(anchor.copy(running = false))
         }
     }
-    suspend fun stop() {
-        db.withTransaction {
-            val anchor = dao.tracking() ?: return@withTransaction
-            val now = clock.now()
-            if (anchor.running) persistInterval(anchor, now)
-            anchor.sessionId?.let { id ->
+    /** Stops the active session. Returns false if discarded for being under [minSessionDurationMs]. */
+    suspend fun stop(): Boolean = db.withTransaction {
+        val anchor = dao.tracking() ?: return@withTransaction true
+        val now = clock.now()
+        if (anchor.running) persistInterval(anchor, now)
+        var kept = true
+        anchor.sessionId?.let { id ->
+            val sessionTotalMs = dao.sessionMs(id)
+            if (minSessionDurationMs > 0L && sessionTotalMs < minSessionDurationMs) {
+                dao.deleteSession(id)
+                anchor.taskId?.let { taskId ->
+                    if (dao.sessionCountForTask(taskId) == 0) {
+                        dao.deleteTask(taskId)
+                    }
+                }
+                kept = false
+            } else {
                 dao.session(id)?.let { session ->
                     val lastIntervalEnd = dao.lastIntervalEnd(id) ?: session.startedAt
                     dao.updateSession(session.copy(
@@ -77,7 +105,149 @@ class TrackerRepository(val db: TrackerDatabase, private val clock: TimeSource) 
                     ))
                 }
             }
-            dao.setTracking(TrackingEntity())
+        }
+        dao.setTracking(TrackingEntity())
+        kept
+    }
+    /** Removes previously saved closed sessions under [minSessionDurationMs] and empty non-active tasks. */
+    suspend fun pruneShortEntries() {
+        if (minSessionDurationMs <= 0L) return
+        db.withTransaction {
+            val active = dao.tracking()
+            val sessions = dao.allSessions()
+            for (session in sessions) {
+                if (session.endedAt != null && session.id != active?.sessionId) {
+                    if (dao.sessionMs(session.id) < minSessionDurationMs) {
+                        dao.deleteSession(session.id)
+                    }
+                }
+            }
+            val tasks = dao.allTasks()
+            for (task in tasks) {
+                if (task.id != active?.taskId && dao.sessionCountForTask(task.id) == 0) {
+                    dao.deleteTask(task.id)
+                }
+            }
+        }
+    }
+    /** Removes selected (day, taskId) entries from Home, trimming intervals cleanly at day boundaries. */
+    suspend fun deleteHomeItems(items: List<Pair<LocalDate?, Long>>, zone: ZoneId) {
+        if (items.isEmpty()) return
+        db.withTransaction {
+            val today = currentDate(zone)
+            for ((day, taskId) in items.distinct()) {
+                val active = dao.tracking()
+                if (day == null) {
+                    if (active?.taskId == taskId) {
+                        dao.setTracking(TrackingEntity())
+                    }
+                    dao.deleteTask(taskId)
+                    continue
+                }
+                val dayStart = day.atStartOfDay(zone).toInstant().toEpochMilli()
+                val dayEnd = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+
+                if (active?.taskId == taskId) {
+                    val liveTouchesDay = (active.running && (
+                        day == today ||
+                            (active.startWallMs < dayEnd && clock.now().wallMs > dayStart)
+                        )) || (active.sessionId != null && dao.intervalsForSession(active.sessionId)
+                        .any { it.startedAt < dayEnd && it.endedAt > dayStart })
+                    if (liveTouchesDay) {
+                        dao.setTracking(TrackingEntity())
+                    }
+                }
+
+                val intervals = dao.intervalsForTask(taskId)
+                for (interval in intervals) {
+                    if (interval.endedAt <= dayStart || interval.startedAt >= dayEnd) continue
+                    when {
+                        interval.startedAt >= dayStart && interval.endedAt <= dayEnd -> {
+                            dao.deleteInterval(interval.id)
+                        }
+                        interval.startedAt < dayStart && interval.endedAt > dayEnd -> {
+                            dao.updateInterval(interval.copy(
+                                endedAt = dayStart,
+                                durationMs = TimeMath.safeDuration(interval.startedAt, dayStart)
+                            ))
+                            dao.insertInterval(TimeIntervalEntity(
+                                taskId = interval.taskId,
+                                sessionId = interval.sessionId,
+                                startedAt = dayEnd,
+                                endedAt = interval.endedAt,
+                                durationMs = TimeMath.safeDuration(dayEnd, interval.endedAt),
+                                notes = interval.notes
+                            ))
+                        }
+                        interval.startedAt < dayStart -> {
+                            dao.updateInterval(interval.copy(
+                                endedAt = dayStart,
+                                durationMs = TimeMath.safeDuration(interval.startedAt, dayStart)
+                            ))
+                        }
+                        else -> {
+                            dao.updateInterval(interval.copy(
+                                startedAt = dayEnd,
+                                durationMs = TimeMath.safeDuration(dayEnd, interval.endedAt)
+                            ))
+                        }
+                    }
+                }
+
+                val currentTracking = dao.tracking()
+                for (session in dao.sessionsForTask(taskId)) {
+                    val remaining = dao.intervalsForSession(session.id)
+                    val remainingMs = remaining.sumOf { it.durationMs }
+                    val isTooShortClosed = minSessionDurationMs > 0L &&
+                        session.endedAt != null && remainingMs < minSessionDurationMs
+                    if (remaining.isEmpty() || isTooShortClosed) {
+                        if (currentTracking?.sessionId == session.id) {
+                            dao.setTracking(TrackingEntity())
+                        }
+                        dao.deleteSession(session.id)
+                    }
+                }
+
+                if (dao.tracking()?.taskId != taskId && dao.sessionCountForTask(taskId) == 0) {
+                    dao.deleteTask(taskId)
+                }
+            }
+        }
+    }
+    /** Merges all [sourceTaskIds] into [targetTaskId], preserving sessions, intervals, labels, and active tracking. */
+    suspend fun mergeTasks(targetTaskId: Long, sourceTaskIds: List<Long>) {
+        val cleanSourceIds = sourceTaskIds.distinct().filter { it != targetTaskId }
+        if (cleanSourceIds.isEmpty()) return
+        db.withTransaction {
+            val target = dao.task(targetTaskId) ?: return@withTransaction
+            val sources = cleanSourceIds.mapNotNull { dao.task(it) }
+            if (sources.isEmpty()) return@withTransaction
+
+            var description = target.description
+            var projectId = target.projectId
+            for (source in sources) {
+                if (description.isBlank() && source.description.isNotBlank()) {
+                    description = source.description
+                }
+                if (projectId == null && source.projectId != null) {
+                    projectId = source.projectId
+                }
+                for (labelId in dao.labelIdsForTask(source.id)) {
+                    dao.addLabel(TaskLabelEntity(targetTaskId, labelId))
+                }
+                dao.reassignSessions(source.id, targetTaskId)
+                dao.reassignIntervals(source.id, targetTaskId)
+                val active = dao.tracking()
+                if (active?.taskId == source.id) {
+                    dao.setTracking(active.copy(taskId = targetTaskId))
+                }
+                dao.deleteTask(source.id)
+            }
+            dao.updateTask(target.copy(
+                description = description,
+                projectId = projectId,
+                updatedAt = clock.now().wallMs
+            ))
         }
     }
     suspend fun checkTime(): TimeSnapshot = db.withTransaction {
@@ -90,6 +260,9 @@ class TrackerRepository(val db: TrackerDatabase, private val clock: TimeSource) 
     }
     internal fun elapsed(anchor: TrackingEntity, now: ClockSample = clock.now()): Long =
         TimeMath.elapsedMs(TimeAnchor(anchor.startWallMs, anchor.startElapsedMs, anchor.startBootId), now)
+
+    internal fun currentDate(zone: ZoneId): LocalDate =
+        Instant.ofEpochMilli(clock.now().wallMs).atZone(zone).toLocalDate()
 
     private suspend fun persistInterval(anchor: TrackingEntity, now: ClockSample) {
         val taskId = anchor.taskId ?: return
