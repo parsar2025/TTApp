@@ -7,12 +7,16 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.ttapp.domain.ClockSample
 import kotlinx.coroutines.runBlocking
 import org.junit.After
-import org.junit.Before
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.io.File
+import java.time.LocalDate
+import java.time.ZoneId
 
 @RunWith(AndroidJUnit4::class)
 class TrackerRepositoryTest {
@@ -30,22 +34,26 @@ class TrackerRepositoryTest {
         db.close()
     }
 
-    private class TestClock : TimeSource {
-        var sample = ClockSample(1_700_000_000_000L, 1000, 1)
+    private class TestClock(
+        initialWallMs: Long = 1_700_000_000_000L
+    ) : TimeSource {
+        var sample = ClockSample(initialWallMs, 1000, 1)
             private set
 
         override fun now() = sample
 
         fun advance(ms: Long, wallDelta: Long = ms) {
-            sample = sample.copy(wallMs = sample.wallMs + wallDelta,
-                elapsedMs = sample.elapsedMs + ms)
+            sample = sample.copy(
+                wallMs = sample.wallMs + wallDelta,
+                elapsedMs = sample.elapsedMs + ms
+            )
         }
     }
 
     @Test
     fun pauseResumeAndStopSaveExactIntervalsWithoutCountingBreaks() = runBlocking {
         val clock = TestClock()
-        val repo = TrackerRepository(db, clock)
+        val repo = TrackerRepository(db, clock, minSessionDurationMs = 0L)
         val task = repo.create("Stopwatch")
         val start = clock.sample.wallMs
         repo.start(task)
@@ -76,7 +84,7 @@ class TrackerRepositoryTest {
     @Test
     fun stoppingPausedAndStartingAgainKeepsSeparateSessionAndLifetimeTotals() = runBlocking {
         val clock = TestClock()
-        val repo = TrackerRepository(db, clock)
+        val repo = TrackerRepository(db, clock, minSessionDurationMs = 0L)
         val task = repo.create("Repeat")
         repo.start(task)
         clock.advance(2000)
@@ -98,7 +106,7 @@ class TrackerRepositoryTest {
     @Test
     fun duplicateActionsAndImmediateStopDoNotAddExtraIntervals() = runBlocking {
         val clock = TestClock()
-        val repo = TrackerRepository(db, clock)
+        val repo = TrackerRepository(db, clock, minSessionDurationMs = 0L)
         val task = repo.create("Repeated actions")
         repo.start(task)
         repo.stop()
@@ -120,7 +128,7 @@ class TrackerRepositoryTest {
     @Test
     fun wallClockCorrectionDoesNotChangeSavedDuration() = runBlocking {
         val clock = TestClock()
-        val repo = TrackerRepository(db, clock)
+        val repo = TrackerRepository(db, clock, minSessionDurationMs = 0L)
         val task = repo.create("Clock change")
         val start = clock.sample.wallMs
         repo.start(task)
@@ -139,7 +147,7 @@ class TrackerRepositoryTest {
         var now = ClockSample(1_700_000_000_000L, 1000, 1)
         val repo = TrackerRepository(db, object : TimeSource {
             override fun now() = now
-        })
+        }, minSessionDurationMs = 0L)
         fun advance(ms: Long) {
             now = now.copy(wallMs = now.wallMs + ms, elapsedMs = now.elapsedMs + ms)
         }
@@ -169,13 +177,13 @@ class TrackerRepositoryTest {
         fun open() = Room.databaseBuilder(context, TrackerDatabase::class.java, name).build()
         var disk = open()
         try {
-            val repo = TrackerRepository(disk, clock)
+            val repo = TrackerRepository(disk, clock, minSessionDurationMs = 0L)
             val task = repo.create("Persistent timer")
             repo.start(task)
             disk.close()
             now = now.copy(wallMs = now.wallMs + 4000, elapsedMs = 5000)
             disk = open()
-            val reopened = TrackerRepository(disk, clock)
+            val reopened = TrackerRepository(disk, clock, minSessionDurationMs = 0L)
             assertEquals(4000L, reopened.checkTime().sessionMs)
             now = now.copy(wallMs = now.wallMs + 6000, elapsedMs = 100, bootId = 2)
             reopened.stop()
@@ -192,7 +200,7 @@ class TrackerRepositoryTest {
         var now = ClockSample(1_700_000_000_000L, 1000, 1)
         val repo = TrackerRepository(db, object : TimeSource {
             override fun now() = now
-        })
+        }, minSessionDurationMs = 0L)
         val task = repo.create("Backup test")
         repo.start(task)
         now = now.copy(wallMs = now.wallMs + 5000, elapsedMs = now.elapsedMs + 5000)
@@ -210,5 +218,76 @@ class TrackerRepositoryTest {
         } finally {
             file.delete()
         }
+    }
+
+    @Test
+    fun stopDiscardsSessionsUnderOneMinuteAndDeletesEmptyTask() = runBlocking {
+        val clock = TestClock()
+        val repo = TrackerRepository(db, clock) // default 60_000ms
+        val shortTask = repo.create("Quick test")
+        repo.start(shortTask)
+        clock.advance(45_000L)
+        val keptShort = repo.stop()
+        assertFalse(keptShort)
+        assertNull(repo.dao.task(shortTask))
+        assertTrue(repo.dao.allSessions().isEmpty())
+        assertTrue(repo.dao.allIntervals().isEmpty())
+
+        val validTask = repo.create("Valid work")
+        repo.start(validTask)
+        clock.advance(75_000L)
+        val keptValid = repo.stop()
+        assertTrue(keptValid)
+        assertEquals(75_000L, repo.dao.taskMs(validTask))
+    }
+
+    @Test
+    fun deleteHomeItemsDeletesOnlyTargetDayAndPreservesOtherDays() = runBlocking {
+        val zone = ZoneId.of("UTC")
+        val day1 = LocalDate.of(2026, 12, 10)
+        val day2 = LocalDate.of(2026, 12, 11)
+        val day1Start = day1.atTime(9, 0).atZone(zone).toInstant().toEpochMilli()
+        val clock = TestClock(day1Start)
+        val repo = TrackerRepository(db, clock)
+        val task = repo.create("Reading")
+        repo.start(task)
+        clock.advance(3_600_000L)
+        repo.stop()
+
+        val day2Start = day2.atTime(10, 0).atZone(zone).toInstant().toEpochMilli()
+        clock.advance(day2Start - clock.sample.wallMs)
+        repo.start(task)
+        clock.advance(7_200_000L)
+        repo.stop()
+
+        repo.deleteHomeItems(listOf(day1 to task), zone)
+        assertEquals(7_200_000L, repo.dao.taskMs(task))
+        assertEquals(1, repo.dao.allSessions().size)
+    }
+
+    @Test
+    fun mergeTasksMovesSessionsIntervalsAndLabelsIntoTarget() = runBlocking {
+        val clock = TestClock()
+        val repo = TrackerRepository(db, clock)
+        val primary = repo.create("Reading Papers")
+        val duplicate = repo.create("reading-papers", "Extra notes")
+        val labelId = repo.dao.insertLabel(LabelEntity(name = "Study"))
+        repo.dao.addLabel(TaskLabelEntity(duplicate, labelId))
+
+        repo.start(primary)
+        clock.advance(120_000L)
+        repo.stop()
+
+        repo.start(duplicate)
+        clock.advance(180_000L)
+        repo.stop()
+
+        repo.mergeTasks(primary, listOf(duplicate))
+        assertNull(repo.dao.task(duplicate))
+        assertEquals("Reading Papers", repo.dao.task(primary)?.title)
+        assertEquals("Extra notes", repo.dao.task(primary)?.description)
+        assertEquals(300_000L, repo.dao.taskMs(primary))
+        assertEquals(2, repo.dao.sessionsForTask(primary).size)
+        assertEquals(listOf(labelId), repo.dao.labelIdsForTask(primary))
     }
 }
