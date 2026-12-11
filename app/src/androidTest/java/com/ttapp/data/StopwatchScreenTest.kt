@@ -43,7 +43,10 @@ class StopwatchScreenTest {
             )
         }
         if (Build.VERSION.SDK_INT >= 27) {
-            compose.activityRule.scenario.onActivity { it.setShowWhenLocked(true) }
+            compose.activityRule.scenario.onActivity {
+                it.setShowWhenLocked(true)
+                it.setTurnScreenOn(true)
+            }
         }
     }
 
