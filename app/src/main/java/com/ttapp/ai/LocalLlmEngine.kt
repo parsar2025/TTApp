@@ -22,22 +22,26 @@ enum class AnalysisBriefMode(val key: String, val label: String, val instruction
     DAILY_BRIEF(
         key = "daily_brief",
         label = "Daily Brief",
-        instruction = "Produce exactly 3 concise bullet points labeled: " +
-            "1) Next Best Focus (which job to start now and for how many minutes), " +
-            "2) Focus Tip (one concrete tactic for this time block), " +
-            "3) Routine Alert (any neglected job or late-night drift)."
+        instruction = "Output exactly 3 concise bullet points in this exact format:\n" +
+            "- **Next Best Focus:** Pick the #1 task from BEST NEXT TASK RIGHT NOW, state its sprint duration, and explain why it fits the current time block.\n" +
+            "- **Focus Strategy:** Give one concrete tactic based on the user's median focus block and peak focus window.\n" +
+            "- **Routine Alert:** Mention the top neglected routine (always keeping its real usual time block—never suggest an evening/night task for morning) or the late-night percentage."
     ),
     FOCUS_AUDIT(
         key = "focus_audit",
         label = "Focus Audit",
-        instruction = "Analyze the user's focus block length, peak hours, and pause patterns. " +
-            "Give exactly 3 concise, data-backed bullet points on how to deepen focus and reduce context-switching."
+        instruction = "Output exactly 3 concise bullet points in this exact format:\n" +
+            "- **Peak Window:** State the user's exact peak focus window and which top job fits it best.\n" +
+            "- **Block Length:** Evaluate the median focus block and suggest a concrete uninterrupted sprint duration.\n" +
+            "- **Interruptions:** Address the highest pause/interval rate task with one practical deep-work habit (never invent app features)."
     ),
     HABIT_REVIEW(
         key = "habit_review",
         label = "Habit Review",
-        instruction = "Review the user's top jobs, workflow transitions, and recent session notes. " +
-            "Give exactly 3 concise bullet points highlighting their strongest habit, biggest blind spot, and one schedule adjustment."
+        instruction = "Output exactly 3 concise bullet points in this exact format:\n" +
+            "- **Strongest Habit:** Name the most consistent job with its real session count, median duration, and usual time block.\n" +
+            "- **Blind Spot:** Call out a neglected routine or late-night imbalance using exact numbers from the data.\n" +
+            "- **Schedule Adjustment:** Suggest one realistic tweak that respects each task's usual time block and workflow transitions."
     )
 }
 
@@ -206,22 +210,25 @@ object LocalLlmEngine {
     private fun runPromptOnce(eng: Engine, mode: AnalysisBriefMode, groundedStats: String): String {
         val systemPrompt =
             "You are TTApp's private on-device behavioral analyst. " +
-                "Never chat, greet, or ask follow-up questions. " +
-                "Output only concise, practical bullet points strictly grounded in the provided local stats. " +
-                "Never invent tasks or numbers."
+                "STRICT RULES: " +
+                "1) Never chat, greet, or ask questions. " +
+                "2) Use ONLY task names, numbers, and time blocks present in the provided data. " +
+                "3) NEVER contradict a task's usual time block (for example, never suggest an Evening or Late Night task for Morning). " +
+                "4) NEVER invent app features, menus, or external tools, and never mistake a session note for an app name. " +
+                "5) Use clean markdown bold with no extra spaces inside asterisks like **Label:**."
 
         val convConfig = ConversationConfig(
             systemInstruction = Contents.of(systemPrompt),
-            samplerConfig = SamplerConfig(topK = 20, topP = 0.9, temperature = 0.35),
+            samplerConfig = SamplerConfig(topK = 20, topP = 0.85, temperature = 0.2),
             extraContext = mapOf("enable_thinking" to false),
-            maxOutputToken = 384,
+            maxOutputToken = 360,
             thinkingConfig = ThinkingConfig(enableThinking = false)
         )
 
         val userPrompt = buildString {
             appendLine(groundedStats.trim())
             appendLine()
-            appendLine("Task: ${mode.instruction}")
+            appendLine(mode.instruction)
         }
 
         val message = eng.createConversation(convConfig).use { conversation ->
@@ -238,9 +245,30 @@ object LocalLlmEngine {
             "backend=$activeBackendLabel mode=${mode.key} contentLen=${rawContent.length} channels=${message.channels.keys}"
         )
 
-        return (rawContent.ifBlank { channelFallback })
+        return normalizeBriefMarkdown(rawContent.ifBlank { channelFallback })
+    }
+
+    internal fun normalizeBriefMarkdown(raw: String): String {
+        return raw
             .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
             .replace(Regex("<think>[\\s\\S]*$", RegexOption.IGNORE_CASE), "")
+            // Fix sloppy "** text **" spacing emitted by small models
+            .replace(Regex("\\*\\*\\s+([^*\\n]+?)\\s+\\*\\*"), "**$1**")
+            .replace(Regex("\\*\\*\\s+([^*\\n]+?)\\*\\*"), "**$1**")
+            .replace(Regex("\\*\\*([^*\\n]+?)\\s+\\*\\*"), "**$1**")
+            // Normalize numbered or asterisk bullets into clean "- " lines
+            .lines()
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .joinToString("\n") { line ->
+                when {
+                    line.startsWith("* ") -> "- " + line.removePrefix("* ").trimStart()
+                    line.startsWith("• ") -> "- " + line.removePrefix("• ").trimStart()
+                    Regex("^\\d+[.)]\\s+").containsMatchIn(line) ->
+                        "- " + line.replaceFirst(Regex("^\\d+[.)]\\s+"), "")
+                    else -> line
+                }
+            }
             .trim()
     }
 

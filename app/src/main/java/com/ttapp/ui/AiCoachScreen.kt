@@ -15,9 +15,14 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.ttapp.ai.*
 import com.ttapp.data.TrackerRepository
@@ -61,11 +66,14 @@ fun AiCoachScreen(
         )
     }
 
-    val recentDescriptions = remember(sessions) {
+    val recentDescriptions = remember(sessions, tasksById) {
         sessions
             .sortedByDescending { it.endedAt ?: it.startedAt }
-            .map { it.notes.trim() }
-            .filter { it.isNotBlank() }
+            .mapNotNull { s ->
+                val note = s.notes.trim()
+                if (note.isBlank()) null
+                else "${tasksById[s.taskId]?.title ?: "Task"}: $note"
+            }
             .take(5)
     }
 
@@ -103,7 +111,18 @@ fun AiCoachScreen(
         llmStatus = "Analyzing your patterns locally…"
         scope.launch {
             try {
-                val grounded = PatternEngine.buildLlmContext(report, recentDescriptions)
+                val nowMs = System.currentTimeMillis()
+                val freshReport = PatternEngine.analyze(
+                    tasks = tasks,
+                    sessions = sessions,
+                    intervals = intervals,
+                    zone = zone,
+                    nowMs = nowMs,
+                    policy = policy,
+                    activeNormalizedTasks = activeNormalized,
+                    minSessionDurationMs = repo.minSessionDurationMs
+                )
+                val grounded = PatternEngine.buildLlmContext(freshReport, recentDescriptions, zone, nowMs)
                 val brief = LocalLlmEngine.generateBrief(context, today, mode, grounded)
                 cachedBrief = brief
                 llmStatus = "Offline · ${brief.backendLabel} · ${brief.modelName}"
@@ -272,10 +291,15 @@ fun AiCoachScreen(
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Column(Modifier.padding(12.dp)) {
+                                        val accent = Cyan
+                                        val textColor = SoftWhite
+                                        val formatted = remember(brief.text, accent, textColor) {
+                                            formatBriefMarkdown(brief.text, accent, textColor)
+                                        }
                                         Text(
-                                            brief.text,
+                                            text = formatted,
                                             style = MaterialTheme.typography.bodyMedium,
-                                            color = SoftWhite
+                                            color = textColor
                                         )
                                         Spacer(Modifier.height(6.dp))
                                         Text(
@@ -464,5 +488,53 @@ private fun CoachStat(label: String, value: String, highlight: Boolean, modifier
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+    }
+}
+
+private val BOLD_SPAN_REGEX = Regex("\\*\\*(.+?)\\*\\*")
+
+/** Parses lightweight markdown (**bold**, bullets) into a cleanly styled AnnotatedString. */
+private fun formatBriefMarkdown(raw: String, accentColor: Color, bodyColor: Color): AnnotatedString {
+    val lines = raw.lines().map { it.trim() }.filter { it.isNotBlank() }
+    return buildAnnotatedString {
+        lines.forEachIndexed { idx, originalLine ->
+            if (idx > 0) append("\n\n")
+            val isBullet = originalLine.startsWith("- ") || originalLine.startsWith("* ") || originalLine.startsWith("• ")
+            val line = when {
+                originalLine.startsWith("- ") -> originalLine.removePrefix("- ").trimStart()
+                originalLine.startsWith("* ") -> originalLine.removePrefix("* ").trimStart()
+                originalLine.startsWith("• ") -> originalLine.removePrefix("• ").trimStart()
+                else -> originalLine
+            }
+            if (isBullet) {
+                withStyle(SpanStyle(color = accentColor, fontWeight = FontWeight.Bold)) {
+                    append("• ")
+                }
+            }
+            var cursor = 0
+            for (match in BOLD_SPAN_REGEX.findAll(line)) {
+                if (match.range.first > cursor) {
+                    withStyle(SpanStyle(color = bodyColor)) {
+                        append(line.substring(cursor, match.range.first))
+                    }
+                }
+                val boldText = match.groupValues[1].trim()
+                val isLeadingLabel = match.range.first == 0 || boldText.endsWith(":")
+                withStyle(
+                    SpanStyle(
+                        color = if (isLeadingLabel) accentColor else bodyColor,
+                        fontWeight = FontWeight.Bold
+                    )
+                ) {
+                    append(boldText)
+                }
+                cursor = match.range.last + 1
+            }
+            if (cursor < line.length) {
+                withStyle(SpanStyle(color = bodyColor)) {
+                    append(line.substring(cursor))
+                }
+            }
+        }
     }
 }

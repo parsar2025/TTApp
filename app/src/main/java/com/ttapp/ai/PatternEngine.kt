@@ -360,28 +360,65 @@ object PatternEngine {
         )
     }
 
-    /** Compact, grounded context prompt fed into the on-device LLM so answers are strictly based on real user data. */
-    fun buildLlmContext(report: PersonalPatternReport, recentDescriptions: List<String>): String {
+    /** Compact, grounded context prompt fed into the on-device LLM so small models stay strictly factual. */
+    fun buildLlmContext(
+        report: PersonalPatternReport,
+        recentDescriptions: List<String>,
+        zone: ZoneId = ZoneId.systemDefault(),
+        nowMs: Long = System.currentTimeMillis()
+    ): String {
+        val nowZdt = Instant.ofEpochMilli(nowMs).atZone(zone)
+        val timeStr = String.format(Locale.US, "%02d:%02d", nowZdt.hour, nowZdt.minute)
+        val dayType = if (nowZdt.dayOfWeek.value >= 6) "Weekend" else "Weekday"
+
         val sb = StringBuilder()
-        sb.appendLine("User time-tracking stats (100% local device data):")
-        sb.appendLine("- Sessions analyzed: ${report.totalSessionsAnalyzed}, total: ${String.format(Locale.US, "%.1f", report.totalTrackedHours)}h")
-        sb.appendLine("- Current time block: ${report.currentBlock.label}")
-        sb.appendLine("- Peak focus window: ${report.peakHourLabel}, median session: ${report.medianFocusMinutes}m, late-night sessions: ${report.lateNightPercent}%")
-        if (report.taskProfiles.isNotEmpty()) {
-            sb.appendLine("- Top jobs/tasks:")
-            report.taskProfiles.take(5).forEach { p ->
-                val hrs = String.format(Locale.US, "%.1f", p.totalMs / 3_600_000.0)
-                sb.appendLine("  * ${p.title}: ${hrs}h (${p.sessionCount}x, median ${p.medianSessionMinutes}m, best in ${p.bestBlock.label}, last ${p.daysSinceLastTracked}d ago)")
+        sb.appendLine("NOW: $timeStr ($dayType), current time block = ${report.currentBlock.label}")
+        sb.appendLine("OVERALL: ${report.totalSessionsAnalyzed} sessions, ${String.format(Locale.US, "%.1f", report.totalTrackedHours)}h total | Peak focus window: ${report.peakHourLabel} | Median focus block: ${report.medianFocusMinutes}m | Late-night (22-05): ${report.lateNightPercent}%")
+
+        if (report.recommendations.isNotEmpty()) {
+            sb.appendLine("BEST NEXT TASK RIGHT NOW (for ${report.currentBlock.label}):")
+            report.recommendations.take(2).forEachIndexed { idx, rec ->
+                sb.appendLine("  ${idx + 1}. ${rec.title} — ${rec.suggestedBlockMinutes}m sprint (${rec.reason})")
             }
         }
+
+        if (report.taskProfiles.isNotEmpty()) {
+            sb.appendLine("TASK TIME-OF-DAY PROFILES (never contradict a task's usual time block):")
+            report.taskProfiles.take(5).forEach { p ->
+                val hrs = String.format(Locale.US, "%.1f", p.totalMs / 3_600_000.0)
+                val pauses = String.format(Locale.US, "%.1f", p.avgPauseIntervalsPerSession)
+                sb.appendLine("  * ${p.title}: ${hrs}h, ${p.sessionCount}x, median ${p.medianSessionMinutes}m, usual time: ${p.bestBlock.label}, last: ${p.daysSinceLastTracked}d ago, avg intervals/session: $pauses")
+            }
+        }
+
+        val neglected = report.taskProfiles.filter { it.sessionCount >= 3 && it.daysSinceLastTracked >= 3 }
+        if (neglected.isNotEmpty()) {
+            sb.appendLine("NEGLECTED ROUTINES:")
+            neglected.take(2).forEach { n ->
+                sb.appendLine("  * ${n.title}: untouched for ${n.daysSinceLastTracked}d (usually done in ${n.bestBlock.label}, ~${n.medianSessionMinutes}m)")
+            }
+        }
+
+        val fragmented = report.taskProfiles
+            .filter { it.sessionCount >= 2 }
+            .sortedByDescending { it.avgPauseIntervalsPerSession }
+            .take(2)
+        if (fragmented.isNotEmpty()) {
+            sb.appendLine("PAUSE / INTERRUPTION RATES:")
+            fragmented.forEach { f ->
+                sb.appendLine("  * ${f.title}: ${String.format(Locale.US, "%.1f", f.avgPauseIntervalsPerSession)} intervals/session (median ${f.medianSessionMinutes}m)")
+            }
+        }
+
         if (report.transitions.isNotEmpty()) {
-            sb.appendLine("- Common task transitions:")
+            sb.appendLine("COMMON WORKFLOW TRANSITIONS:")
             report.transitions.take(3).forEach { t ->
                 sb.appendLine("  * ${t.fromTitle} -> ${t.toTitle} (${t.probabilityPercent}%)")
             }
         }
+
         if (recentDescriptions.isNotEmpty()) {
-            sb.appendLine("- Recent session notes: ${recentDescriptions.take(5).joinToString("; ")}")
+            sb.appendLine("RECENT SESSION NOTES (task: note): ${recentDescriptions.take(5).joinToString(" | ")}")
         }
         return sb.toString()
     }

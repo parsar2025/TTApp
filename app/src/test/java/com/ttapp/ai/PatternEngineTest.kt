@@ -88,8 +88,23 @@ class PatternEngineTest {
         assertEquals("Uni", topTrans.toTitle)
         assertEquals(100, topTrans.probabilityPercent)
 
-        val llmContext = PatternEngine.buildLlmContext(report, listOf("Morning gym", "Slides"))
+        val llmContext = PatternEngine.buildLlmContext(
+            report = report,
+            recentDescriptions = listOf("workout: Morning gym", "Uni: Slides"),
+            zone = zone,
+            nowMs = nowMs
+        )
         assertTrue(llmContext.contains("Peak focus window: 09:00 – 11:00"))
+        assertTrue(llmContext.contains("BEST NEXT TASK RIGHT NOW"))
+        assertTrue(llmContext.contains("1. Uni"))
         assertTrue(llmContext.contains("workout -> Uni"))
+
+        val cleaned = LocalLlmEngine.normalizeBriefMarkdown(
+            "1) ** Next Best Focus: ** Start Uni\n* ** Focus Tip: ** Protect 09:00–11:00"
+        )
+        assertEquals(
+            "- **Next Best Focus:** Start Uni\n- **Focus Tip:** Protect 09:00–11:00",
+            cleaned
+        )
     }
 }
