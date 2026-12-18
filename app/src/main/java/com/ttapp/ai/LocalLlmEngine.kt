@@ -2,12 +2,42 @@ package com.ttapp.ai
 
 import android.content.Context
 import android.net.Uri
-import com.google.mediapipe.tasks.genai.llminference.LlmInference
+import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Contents
+import com.google.ai.edge.litertlm.ConversationConfig
+import com.google.ai.edge.litertlm.Engine
+import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.LogSeverity
+import com.google.ai.edge.litertlm.SamplerConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.time.LocalDate
+
+enum class AnalysisBriefMode(val key: String, val label: String, val instruction: String) {
+    DAILY_BRIEF(
+        key = "daily_brief",
+        label = "Daily Brief",
+        instruction = "Produce exactly 3 concise bullet points labeled: " +
+            "1) Next Best Focus (which job to start now and for how many minutes), " +
+            "2) Focus Tip (one concrete tactic for this time block), " +
+            "3) Routine Alert (any neglected job or late-night drift)."
+    ),
+    FOCUS_AUDIT(
+        key = "focus_audit",
+        label = "Focus Audit",
+        instruction = "Analyze the user's focus block length, peak hours, and pause patterns. " +
+            "Give exactly 3 concise, data-backed bullet points on how to deepen focus and reduce context-switching."
+    ),
+    HABIT_REVIEW(
+        key = "habit_review",
+        label = "Habit Review",
+        instruction = "Review the user's top jobs, workflow transitions, and recent session notes. " +
+            "Give exactly 3 concise bullet points highlighting their strongest habit, biggest blind spot, and one schedule adjustment."
+    )
+}
 
 data class LocalModelInfo(
     val file: File,
@@ -15,18 +45,26 @@ data class LocalModelInfo(
     val sizeMb: Long
 )
 
+data class CachedBrief(
+    val text: String,
+    val backendLabel: String,
+    val modelName: String
+)
+
 /**
- * 100% on-device LLM wrapper backed by MediaPipe Tasks GenAI (LiteRT).
- * Keeps model files outside the APK in app external storage so updates stay lightweight
- * and zero personal data ever leaves the phone.
+ * 100% on-device LLM analysis engine backed by Google LiteRT-LM (.litertlm).
+ * Supports GPU acceleration on Snapdragon/Adreno with automatic CPU fallback.
+ * Models stay outside the APK in app external storage so updates stay small and private.
  */
 object LocalLlmEngine {
-    const val DEFAULT_MODEL_FILENAME = "qwen2.5-0.5b-instruct.task"
+    const val DEFAULT_MODEL_FILENAME = "Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm"
     private const val MIN_VALID_BYTES = 50L * 1024L * 1024L // 50 MB sanity floor
+    private const val PREFS_NAME = "ttapp_ai_briefs"
 
     private val lock = Mutex()
-    private var engine: LlmInference? = null
+    private var engine: Engine? = null
     private var loadedPath: String? = null
+    private var activeBackendLabel: String = "CPU"
 
     fun modelsDir(context: Context): File {
         val base = context.getExternalFilesDir(null) ?: context.filesDir
@@ -36,7 +74,7 @@ object LocalLlmEngine {
     fun findInstalledModel(context: Context): LocalModelInfo? {
         val dir = modelsDir(context)
         val candidates = dir.listFiles()
-            ?.filter { it.isFile && (it.name.endsWith(".task", ignoreCase = true) || it.name.endsWith(".bin", ignoreCase = true)) && it.length() >= MIN_VALID_BYTES }
+            ?.filter { it.isFile && it.name.endsWith(".litertlm", ignoreCase = true) && it.length() >= MIN_VALID_BYTES }
             ?.sortedByDescending { it.lastModified() }
             .orEmpty()
         val chosen = candidates.firstOrNull() ?: return null
@@ -47,13 +85,32 @@ object LocalLlmEngine {
         )
     }
 
+    fun getCachedBrief(context: Context, day: LocalDate, mode: AnalysisBriefMode): CachedBrief? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefix = "${day}_${mode.key}"
+        val text = prefs.getString("${prefix}_text", null)?.takeIf { it.isNotBlank() } ?: return null
+        val backend = prefs.getString("${prefix}_backend", "On-Device") ?: "On-Device"
+        val model = prefs.getString("${prefix}_model", "Local LLM") ?: "Local LLM"
+        return CachedBrief(text = text, backendLabel = backend, modelName = model)
+    }
+
+    private fun saveCachedBrief(context: Context, day: LocalDate, mode: AnalysisBriefMode, brief: CachedBrief) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val prefix = "${day}_${mode.key}"
+        prefs.edit()
+            .putString("${prefix}_text", brief.text)
+            .putString("${prefix}_backend", brief.backendLabel)
+            .putString("${prefix}_model", brief.modelName)
+            .apply()
+    }
+
     suspend fun importModel(context: Context, sourceUri: Uri, fileName: String = DEFAULT_MODEL_FILENAME): LocalModelInfo =
         withContext(Dispatchers.IO) {
             val safeName = fileName
                 .substringAfterLast('/')
                 .substringAfterLast('\\')
                 .ifBlank { DEFAULT_MODEL_FILENAME }
-                .let { if (it.endsWith(".task", true) || it.endsWith(".bin", true)) it else "$it.task" }
+                .let { if (it.endsWith(".litertlm", true)) it else "$it.litertlm" }
             val dest = File(modelsDir(context), safeName)
             val tmp = File(modelsDir(context), "$safeName.tmp")
             context.contentResolver.openInputStream(sourceUri)?.use { input ->
@@ -61,7 +118,7 @@ object LocalLlmEngine {
             } ?: error("Could not read selected model file")
             if (tmp.length() < MIN_VALID_BYTES) {
                 tmp.delete()
-                error("Selected file is too small to be a valid MediaPipe .task LLM model")
+                error("Selected file is too small to be a valid .litertlm model")
             }
             if (dest.exists()) dest.delete()
             check(tmp.renameTo(dest)) { "Could not save model file" }
@@ -71,53 +128,109 @@ object LocalLlmEngine {
 
     suspend fun unload() = withContext(Dispatchers.IO) {
         lock.withLock {
-            try {
-                engine?.close()
-            } catch (_: Exception) {
-                // ignore close errors
-            }
-            engine = null
-            loadedPath = null
+            closeCurrentLocked()
         }
     }
 
-    suspend fun generateAdvice(
+    private fun closeCurrentLocked() {
+        val existing = engine
+        engine = null
+        loadedPath = null
+        if (existing != null) {
+            try {
+                existing.close()
+            } catch (_: Exception) {
+                // Never propagate close errors
+            }
+        }
+    }
+
+    private fun ensureEngineLocked(context: Context, model: LocalModelInfo): Engine {
+        val current = engine
+        if (current != null && loadedPath == model.file.absolutePath) {
+            return current
+        }
+        closeCurrentLocked()
+        Engine.setNativeMinLogSeverity(LogSeverity.ERROR)
+        val cacheDir = context.cacheDir.absolutePath
+
+        // Try GPU first for Snapdragon speed; fall back cleanly to CPU if GPU ops/driver unavailable.
+        val gpuAttempt = runCatching {
+            val cfg = EngineConfig(
+                modelPath = model.file.absolutePath,
+                backend = Backend.GPU(),
+                cacheDir = cacheDir
+            )
+            val e = Engine(cfg)
+            e.initialize()
+            e
+        }
+        val initialized = gpuAttempt.getOrNull()?.also {
+            activeBackendLabel = "GPU"
+        } ?: run {
+            val cfg = EngineConfig(
+                modelPath = model.file.absolutePath,
+                backend = Backend.CPU(),
+                cacheDir = cacheDir
+            )
+            val e = Engine(cfg)
+            e.initialize()
+            activeBackendLabel = "CPU"
+            e
+        }
+
+        engine = initialized
+        loadedPath = model.file.absolutePath
+        return initialized
+    }
+
+    suspend fun generateBrief(
         context: Context,
-        groundedStats: String,
-        userQuestion: String
-    ): String = withContext(Dispatchers.IO) {
+        day: LocalDate,
+        mode: AnalysisBriefMode,
+        groundedStats: String
+    ): CachedBrief = withContext(Dispatchers.IO) {
         val model = findInstalledModel(context)
-            ?: error("No local .task model found. Push or import qwen2.5-0.5b-instruct.task first.")
+            ?: error("No .litertlm model found. Push or import Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm first.")
 
         lock.withLock {
-            if (engine == null || loadedPath != model.file.absolutePath) {
-                try {
-                    engine?.close()
-                } catch (_: Exception) {
-                }
-                val options = LlmInference.LlmInferenceOptions.builder()
-                    .setModelPath(model.file.absolutePath)
-                    .setMaxTokens(512)
-                    .setMaxTopK(40)
-                    .build()
-                engine = LlmInference.createFromOptions(context, options)
-                loadedPath = model.file.absolutePath
-            }
+            val eng = ensureEngineLocked(context, model)
+            val systemPrompt =
+                "You are TTApp's private on-device behavioral analyst. " +
+                    "Never chat, greet, or ask follow-up questions. " +
+                    "Output only concise, practical bullet points strictly grounded in the provided local stats. " +
+                    "Never invent tasks or numbers."
 
-            val prompt = buildString {
-                appendLine("<|im_start|>system")
-                appendLine("You are TTApp's private on-device focus coach. Give concise, practical, encouraging advice in 3-5 short bullet points strictly grounded in the user's real stats below. Never invent tasks or numbers.")
-                appendLine("<|im_end|>")
-                appendLine("<|im_start|>user")
+            val convConfig = ConversationConfig(
+                systemInstruction = Contents.of(systemPrompt),
+                samplerConfig = SamplerConfig(topK = 20, topP = 0.9, temperature = 0.35)
+            )
+
+            // Disable Qwen3 chain-of-thought preamble with /no_think for fast, direct structured bullets.
+            val userPrompt = buildString {
+                appendLine("/no_think")
                 appendLine(groundedStats.trim())
                 appendLine()
-                appendLine("Question: ${userQuestion.trim()}")
-                appendLine("<|im_end|>")
-                appendLine("<|im_start|>assistant")
+                appendLine("Task: ${mode.instruction}")
             }
 
-            val raw = engine!!.generateResponse(prompt).orEmpty()
-            raw.replace("<|im_end|>", "").trim().ifBlank { "No response generated. Try asking a shorter question." }
+            val rawText = eng.createConversation(convConfig).use { conversation ->
+                conversation.sendMessage(userPrompt).toString()
+            }
+
+            // Strip any residual <think>...</think> blocks if a reasoning model emits them.
+            val cleaned = rawText
+                .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
+                .trim()
+                .ifBlank { "Not enough pattern signal yet — track a few more sessions and try again." }
+
+            val brief = CachedBrief(
+                text = cleaned,
+                backendLabel = activeBackendLabel,
+                modelName = model.name
+            )
+            saveCachedBrief(context, day, mode, brief)
+            brief
         }
     }
 }

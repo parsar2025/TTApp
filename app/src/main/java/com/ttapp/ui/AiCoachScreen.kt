@@ -4,15 +4,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -45,6 +42,7 @@ fun AiCoachScreen(
     val intervals by repo.intervals.collectAsState(initial = emptyList())
     val activeTrackers by repo.activeTrackers.collectAsState(initial = emptyList())
     val policy by repo.workdayPolicy.collectAsState(initial = WorkdayPolicy())
+    val today = remember(repo, zone, policy) { repo.currentWorkday(zone, policy) }
 
     val tasksById = remember(tasks) { tasks.associateBy { it.id } }
     val activeNormalized = remember(activeTrackers, tasksById) {
@@ -72,8 +70,10 @@ fun AiCoachScreen(
     }
 
     var modelInfo by remember { mutableStateOf(LocalLlmEngine.findInstalledModel(context)) }
-    var question by remember { mutableStateOf("") }
-    var llmResponse by remember { mutableStateOf<String?>(null) }
+    var selectedMode by remember { mutableStateOf(AnalysisBriefMode.DAILY_BRIEF) }
+    var cachedBrief by remember(today, selectedMode) {
+        mutableStateOf(LocalLlmEngine.getCachedBrief(context, today, selectedMode))
+    }
     var llmBusy by remember { mutableStateOf(false) }
     var llmStatus by remember { mutableStateOf("") }
 
@@ -82,7 +82,7 @@ fun AiCoachScreen(
     ) { uri ->
         if (uri != null) {
             llmBusy = true
-            llmStatus = "Importing local model…"
+            llmStatus = "Importing local .litertlm model…"
             scope.launch {
                 try {
                     val imported = LocalLlmEngine.importModel(context, uri)
@@ -97,19 +97,18 @@ fun AiCoachScreen(
         }
     }
 
-    fun askLocalCoach(promptText: String) {
-        if (promptText.isBlank() || llmBusy) return
+    fun runAnalysis(mode: AnalysisBriefMode) {
+        if (llmBusy) return
         llmBusy = true
-        llmStatus = "Thinking on-device…"
-        llmResponse = null
+        llmStatus = "Analyzing your patterns locally…"
         scope.launch {
             try {
                 val grounded = PatternEngine.buildLlmContext(report, recentDescriptions)
-                val answer = LocalLlmEngine.generateAdvice(context, grounded, promptText)
-                llmResponse = answer
-                llmStatus = "100% offline · ${modelInfo?.name ?: "Local LLM"}"
+                val brief = LocalLlmEngine.generateBrief(context, today, mode, grounded)
+                cachedBrief = brief
+                llmStatus = "Offline · ${brief.backendLabel} · ${brief.modelName}"
             } catch (e: Exception) {
-                llmStatus = "Local AI error: ${e.message}"
+                llmStatus = "Analysis error: ${e.message}"
             } finally {
                 llmBusy = false
             }
@@ -123,7 +122,7 @@ fun AiCoachScreen(
             }
             Column(Modifier.weight(1f)) {
                 Text(
-                    "Local AI Coach",
+                    "Local AI Insights",
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                     color = SoftWhite
@@ -146,7 +145,7 @@ fun AiCoachScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             contentPadding = PaddingValues(bottom = 20.dp)
         ) {
-            // 1. Snapshot Summary Card
+            // 1. Learned Rhythm Snapshot
             item {
                 Surface(
                     shape = RoundedCornerShape(18.dp),
@@ -165,7 +164,134 @@ fun AiCoachScreen(
                 }
             }
 
-            // 2. What To Do Next (Ranked ML Recommendations)
+            // 2. 1-Tap On-Device LLM Analysis Brief (LiteRT-LM, zero chat UI)
+            item {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = Graphite,
+                    border = BorderStroke(1.dp, Cyan.copy(alpha = 0.55f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.AutoAwesome, null, tint = Cyan, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "On-Device AI Brief",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = SoftWhite
+                                )
+                                Text(
+                                    modelInfo?.let { "${it.name} (${it.sizeMb} MB)" }
+                                        ?: "No .litertlm model installed",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (modelInfo != null) Cyan else Amber,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { modelPicker.launch(arrayOf("*/*")) },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                border = BorderStroke(1.dp, SubtleBorder)
+                            ) {
+                                Text(
+                                    if (modelInfo == null) "Import" else "Swap",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = SoftWhite
+                                )
+                            }
+                        }
+
+                        if (modelInfo == null) {
+                            Text(
+                                "Install Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm (~328 MB) or Gemma 3 1B (.litertlm) via ADB or \"Import\" to generate private daily briefs and focus audits offline.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Muted
+                            )
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                AnalysisBriefMode.entries.forEach { mode ->
+                                    FilterChip(
+                                        selected = selectedMode == mode,
+                                        onClick = { selectedMode = mode },
+                                        enabled = !llmBusy,
+                                        label = {
+                                            Text(
+                                                mode.label,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1
+                                            )
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+
+                            Button(
+                                onClick = { runAnalysis(selectedMode) },
+                                enabled = !llmBusy,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                if (llmBusy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Carbon
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Analyzing locally…")
+                                } else {
+                                    Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(17.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        if (cachedBrief == null) "Generate ${selectedMode.label}"
+                                        else "Refresh ${selectedMode.label}"
+                                    )
+                                }
+                            }
+                        }
+
+                        if (llmStatus.isNotBlank()) {
+                            Text(llmStatus, style = MaterialTheme.typography.labelSmall, color = Muted)
+                        }
+
+                        AnimatedVisibility(visible = cachedBrief != null) {
+                            cachedBrief?.let { brief ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = Raised,
+                                    border = BorderStroke(1.dp, SubtleBorder),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(Modifier.padding(12.dp)) {
+                                        Text(
+                                            brief.text,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = SoftWhite
+                                        )
+                                        Spacer(Modifier.height(6.dp))
+                                        Text(
+                                            "Generated offline · ${brief.backendLabel} · ${brief.modelName}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Muted
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. What To Do Next (Instant Statistical ML Recommendations)
             item {
                 Text(
                     "Suggested next for ${report.currentBlock.label.substringBefore(" (")}",
@@ -252,7 +378,7 @@ fun AiCoachScreen(
                 }
             }
 
-            // 3. Learned Personal Insights
+            // 4. Learned Pattern Cards
             item {
                 Spacer(Modifier.height(2.dp))
                 Text(
@@ -279,7 +405,7 @@ fun AiCoachScreen(
                 }
             }
 
-            // 4. Common Task Transitions (Markov chain)
+            // 5. Common Task Transitions (Markov chain)
             if (report.transitions.isNotEmpty()) {
                 item {
                     Spacer(Modifier.height(2.dp))
@@ -316,123 +442,6 @@ fun AiCoachScreen(
                                         color = Cyan
                                     )
                                 }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 5. On-Device LLM Coach (MediaPipe / Qwen2.5-0.5B)
-            item {
-                Spacer(Modifier.height(4.dp))
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = Graphite,
-                    border = BorderStroke(1.dp, Cyan.copy(alpha = 0.5f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Rounded.AutoAwesome, null, tint = Cyan, modifier = Modifier.size(20.dp))
-                            Spacer(Modifier.width(8.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    "On-Device AI Assistant",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = SoftWhite
-                                )
-                                Text(
-                                    modelInfo?.let { "Ready · ${it.name} (${it.sizeMb} MB)" }
-                                        ?: "No .task model loaded yet",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (modelInfo != null) Cyan else Amber
-                                )
-                            }
-                            OutlinedButton(
-                                onClick = { modelPicker.launch(arrayOf("*/*")) },
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                border = BorderStroke(1.dp, SubtleBorder)
-                            ) {
-                                Text(if (modelInfo == null) "Import .task" else "Change", style = MaterialTheme.typography.labelSmall, color = SoftWhite)
-                            }
-                        }
-
-                        if (modelInfo == null) {
-                            Text(
-                                "Push qwen2.5-0.5b-instruct.task via ADB or tap \"Import .task\" to run private Q&A coaching completely offline on your phone.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Muted
-                            )
-                        } else {
-                            val quickPrompts = listOf(
-                                "What should I focus on next?",
-                                "How can I improve my focus?",
-                                "Summarize my habits & blind spots"
-                            )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                quickPrompts.forEach { qp ->
-                                    AssistChip(
-                                        onClick = {
-                                            question = qp
-                                            askLocalCoach(qp)
-                                        },
-                                        enabled = !llmBusy,
-                                        label = { Text(qp, style = MaterialTheme.typography.labelSmall) },
-                                        border = BorderStroke(1.dp, Cyan.copy(alpha = 0.35f))
-                                    )
-                                }
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedTextField(
-                                    value = question,
-                                    onValueChange = { question = it },
-                                    placeholder = { Text("Ask your local coach…", color = Muted) },
-                                    singleLine = true,
-                                    shape = RoundedCornerShape(14.dp),
-                                    modifier = Modifier.weight(1f)
-                                )
-                                IconButton(
-                                    onClick = { askLocalCoach(question) },
-                                    enabled = question.isNotBlank() && !llmBusy
-                                ) {
-                                    if (llmBusy) {
-                                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = Cyan)
-                                    } else {
-                                        Icon(Icons.AutoMirrored.Rounded.Send, "Ask", tint = Cyan)
-                                    }
-                                }
-                            }
-                        }
-
-                        if (llmStatus.isNotBlank()) {
-                            Text(llmStatus, style = MaterialTheme.typography.labelSmall, color = Muted)
-                        }
-
-                        AnimatedVisibility(visible = !llmResponse.isNullOrBlank()) {
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = Raised,
-                                border = BorderStroke(1.dp, SubtleBorder),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    llmResponse.orEmpty(),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = SoftWhite,
-                                    modifier = Modifier.padding(12.dp)
-                                )
                             }
                         }
                     }

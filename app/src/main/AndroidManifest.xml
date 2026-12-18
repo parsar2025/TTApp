@@ -21,5 +21,7 @@
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/tracker_widget" />
         </receiver>
         <meta-data android:name="com.samsung.android.support.ongoing_activity" android:value="true" />
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+        <uses-native-library android:name="libvndksupport.so" android:required="false" />
     </application>
 </manifest>
