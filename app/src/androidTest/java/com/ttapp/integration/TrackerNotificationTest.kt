@@ -3,6 +3,7 @@ package com.ttapp.integration
 import android.app.Notification
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.ttapp.ui.TTThemeId
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -61,5 +62,25 @@ class TrackerNotificationTest {
         )
         assertEquals("Elapsed 01:02:03", revealed.extras.getString(Notification.EXTRA_TEXT))
         assertNotNull(revealed.publicVersion)
+    }
+
+    @Test
+    fun allFourThemesSyncNotificationAccentAndChipColorsWithoutColorizedDisqualification() {
+        val seenAccents = mutableSetOf<Int>()
+        for (theme in TTThemeId.entries) {
+            val n = TrackerNotification.buildNotification(
+                context = context,
+                title = "Focus",
+                elapsedMs = 120_000L,
+                running = true,
+                revealElapsed = false,
+                appTheme = theme
+            )
+            assertEquals(theme.notifAccentColor, n.color)
+            assertEquals(theme.notifChipBgColor, n.extras.getInt("android.ongoingActivityNoti.chipBgColor"))
+            assertFalse(n.extras.getBoolean(Notification.EXTRA_COLORIZED, false))
+            seenAccents.add(n.color)
+        }
+        assertEquals(4, seenAccents.size)
     }
 }

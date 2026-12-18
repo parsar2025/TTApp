@@ -249,24 +249,25 @@ object LocalLlmEngine {
     }
 
     internal fun normalizeBriefMarkdown(raw: String): String {
+        val boldPairRegex = Regex("\\*\\*([^*\\n]+?)\\*\\*")
         return raw
             .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
             .replace(Regex("<think>[\\s\\S]*$", RegexOption.IGNORE_CASE), "")
-            // Fix sloppy "** text **" spacing emitted by small models
-            .replace(Regex("\\*\\*\\s+([^*\\n]+?)\\s+\\*\\*"), "**$1**")
-            .replace(Regex("\\*\\*\\s+([^*\\n]+?)\\*\\*"), "**$1**")
-            .replace(Regex("\\*\\*([^*\\n]+?)\\s+\\*\\*"), "**$1**")
-            // Normalize numbered or asterisk bullets into clean "- " lines
+            // Normalize numbered or asterisk bullets into clean "- " lines, then trim sloppy "** x **" bold spans safely per-pair.
             .lines()
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .joinToString("\n") { line ->
-                when {
+                val bulletNormalized = when {
                     line.startsWith("* ") -> "- " + line.removePrefix("* ").trimStart()
                     line.startsWith("• ") -> "- " + line.removePrefix("• ").trimStart()
                     Regex("^\\d+[.)]\\s+").containsMatchIn(line) ->
                         "- " + line.replaceFirst(Regex("^\\d+[.)]\\s+"), "")
                     else -> line
+                }
+                boldPairRegex.replace(bulletNormalized) { m ->
+                    val inner = m.groupValues[1].trim()
+                    if (inner.isEmpty()) "" else "**$inner**"
                 }
             }
             .trim()

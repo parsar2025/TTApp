@@ -218,4 +218,91 @@ class TrackerRepositoryTest {
             context.deleteDatabase(dbName)
         }
     }
+
+    @Test
+    fun renameTaskAndSelectiveDuplicateMergePreserveSessionsAndNotes() = runBlocking {
+        val clock = TestClock()
+        val repo = TrackerRepository(db, clock, minSessionDurationMs = 0L)
+        val uni1 = repo.create("Uni")
+        val uni2 = repo.create("uni ")
+        val work1 = repo.create("Work")
+        val work2 = repo.create("WORK")
+
+        val tr1 = repo.start(uni1, sessionNotes = "Lecture 1")
+        clock.advance(2000)
+        repo.stop(tr1)
+        val tr2 = repo.start(uni2, sessionNotes = "Lecture 2")
+        clock.advance(3000)
+        repo.stop(tr2)
+        val tr3 = repo.start(work1, sessionNotes = "Sprint")
+        clock.advance(4000)
+        repo.stop(tr3)
+        val tr4 = repo.start(work2, sessionNotes = "Review")
+        clock.advance(1000)
+        repo.stop(tr4)
+
+        // Merge ONLY "uni", leave "work" duplicates untouched
+        val merged = repo.mergeSelectedDuplicateGroups(setOf("uni"))
+        assertEquals(1, merged)
+        assertEquals(3, repo.dao.allTasks().size)
+        val remainingUni = repo.dao.allTasks().single { it.title.trim().equals("uni", ignoreCase = true) }
+        assertEquals(2, repo.dao.sessionsForTask(remainingUni.id).size)
+        assertEquals(5000L, repo.dao.taskMs(remainingUni.id))
+
+        // Rename typo on remainingUni
+        repo.renameTask(remainingUni.id, "University")
+        assertEquals("University", repo.dao.task(remainingUni.id)?.title)
+        assertEquals(2, repo.dao.sessionsForTask(remainingUni.id).size)
+    }
+
+    @Test
+    fun themeAndWorkdayCutoffPersistIndependentlyWithClampingAndBackupRoundTrip() = runBlocking {
+        val clock = TestClock()
+        val repo = TrackerRepository(db, clock, minSessionDurationMs = 0L)
+
+        repo.setAppTheme("VIOLET")
+        repo.setWorkdayCutoff(99, 99) // should clamp to 12:59 without resetting themeId
+        assertEquals("VIOLET", repo.getAppThemeId())
+        assertEquals(12, repo.getWorkdayPolicy().cutoffHour)
+        assertEquals(59, repo.getWorkdayPolicy().cutoffMinute)
+
+        val file = File.createTempFile("tracker-v3", ".json", context.cacheDir)
+        try {
+            val uri = Uri.fromFile(file)
+            BackupIO.write(context, repo, uri)
+            repo.setAppTheme("CYAN")
+            repo.setWorkdayCutoff(0, 0)
+            BackupIO.restore(context, repo, uri)
+            assertEquals("VIOLET", repo.getAppThemeId())
+            assertEquals(12, repo.getWorkdayPolicy().cutoffHour)
+            assertEquals(59, repo.getWorkdayPolicy().cutoffMinute)
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
+    fun editCompletedSessionUpdatesDescriptionWorkdayAndDuration() = runBlocking {
+        val zone = ZoneId.of("UTC")
+        val day = LocalDate.of(2026, 12, 18)
+        val clock = TestClock(day.atTime(15, 0).atZone(zone).toInstant().toEpochMilli())
+        val repo = TrackerRepository(db, clock)
+
+        val sid = repo.logManualDuration("Guitar", "", day, 1_800_000L, zone)
+        val prevDay = day.minusDays(1)
+        repo.updateSessionDetails(
+            sessionId = sid,
+            notes = "Fingerstyle chords practice",
+            workDayOverride = prevDay,
+            newStartMs = null,
+            newEndMs = null,
+            manualDurationMs = 2_700_000L,
+            hasTimeRange = false
+        )
+
+        val updated = repo.dao.session(sid)!!
+        assertEquals("Fingerstyle chords practice", updated.notes)
+        assertEquals(prevDay.toString(), updated.workDayOverride)
+        assertEquals(2_700_000L, repo.dao.sessionMs(sid))
+    }
 }

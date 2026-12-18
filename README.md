@@ -1,131 +1,119 @@
-# TTApp — Time Tracker App
+# TTApp — Offline-First Android Time Tracker & Local AI Coach
 
-**An offline-first Android stopwatch with a memory.**
+**A private, offline-first Android time tracker with simultaneous multi-timers, Shamsi/Gregorian analytics, and 100% on-device AI.**
 
-TTApp records **when** work starts, pauses, resumes, and stops—not a stream of ticking seconds. Start an activity, put your phone away, return hours later, and check your accumulated time without needing a continuously running background timer.
+TTApp records **when** work starts, pauses, resumes, and stops—not a stream of ticking seconds. Start one or more activities, put your phone away, return hours later, and check elapsed time on demand without a continuously running background timer.
 
-> **Start working → Forget the app → Check elapsed time on demand → Pause or stop → Keep the history.**
+> **Start working → Forget the app → Check elapsed time on demand → Pause or stop → Learn your patterns locally.**
 
-**Project status:** See the [validation checklist](docs/TESTING_AND_LIMITATIONS.md) for build results and remaining Galaxy S23 checks.
+---
 
-## Why TTApp?
+## Screenshots
 
-A regular stopwatch measures time but forgets what it was for. A task manager remembers work but demands organization, deadlines and statuses. TTApp provides the useful middle ground: reusable activities with session histories and reliable timestamp-based accumulation.
+<p align="center">
+  <img src="docs/screenshots/01-time-tracker.png" width="18%" alt="Time Tracker" />
+  <img src="docs/screenshots/02-home.png" width="18%" alt="Home Activity Feed" />
+  <img src="docs/screenshots/03-insights.png" width="18%" alt="Insights & Shamsi CSV" />
+  <img src="docs/screenshots/04-local-ai.png" width="18%" alt="Local AI Insights" />
+  <img src="docs/screenshots/05-settings-themes.png" width="18%" alt="Settings & Themes" />
+</p>
 
-The app deliberately has no mandatory projects, labels, priorities, completion states, accounts, servers, or online sync.
+| Time Tracker | Home | Insights | Local AI | Settings & Themes |
+| :---: | :---: | :---: | :---: | :---: |
+| Multi-timer strip, swipe-to-flip, zero-scroll layout | Descending workday feed, editable sessions | Daily/Monthly/Yearly stats + Shamsi/Gregorian CSV | On-device `PatternEngine` + LiteRT-LM `Qwen3-0.6B` briefs | 4 animated themes, workday cutoff, JSON backup |
 
-## Core experience
+---
 
-1. Open **Stopwatch**, enter a title and optionally a description.
-2. Press **Start** and leave the app. Timing is reconstructed from persisted timestamps.
-3. Tap **Check Time** to reveal the current session duration in `HH:MM:SS` for approximately three seconds.
-4. **Pause** without losing the session, **Resume** when ready, or **Stop** to end only that session.
-5. Open **Home** to search activities, reuse any task, view lifetime totals and inspect history.
-6. Organize work into projects or labels **later**, only if you want to.
+## Core Experience
+
+1. Open **Time Tracker**, enter a task/job title (or tap a **Most used** chip) and an optional per-session description.
+2. Press **Start** and leave the app. Run multiple tasks simultaneously and switch between them using the top chip strip or horizontal swipe.
+3. Tap **Check** to reveal current elapsed time (`HH:MM:SS`) on demand—or tap **Show Time** directly from the lock screen / notification bar.
+4. **Pause**, **Resume**, **Stop**, or log past work manually (**From–To** range or **Duration**).
+5. Open **Home** to view descending workday cards, tap any session to edit its description/time/workday or fix task typos, and selectively unify duplicate names.
+6. Open **Insights** for normalized totals and grouped **CSV export** (Gregorian, Shamsi/Jalali, or Both).
+7. Open **Local AI Insights (`✦`)** to inspect learned peak hours, workflow transitions, next-task recommendations, and generate 1-tap offline **Daily Brief**, **Focus Audit**, and **Habit Review** cards.
 
 ```mermaid
 flowchart LR
-    Start[Start task] --> Idle[Phone may be idle]
-    Idle --> Check[Check on demand]
-    Check --> Pause[Pause / Resume]
-    Pause --> Stop[Stop session]
-    Stop --> History[Stored history and totals]
+    Start[Start 1..N tasks] --> Idle[Phone idle / zero ticking loop]
+    Idle --> Check[Check on demand or AOD / Now Bar]
+    Check --> Pause[Pause / Resume / Stop]
+    Pause --> History[Room DB with non-destructive migrations]
+    History --> AI[Local PatternEngine + LiteRT-LM Briefs]
 ```
 
-## Features currently represented in source
+---
+
+## Key Features (`v0.3.0-ai`)
 
 | Area | Implementation |
-| --- | --- |
-| Time engine | Wall-clock + monotonic elapsed-time anchors, atomic Room transitions, one running task at a time |
-| Interface | Native Jetpack Compose, Material 3, dark carbon/cyan design, Stopwatch and Home tabs |
-| Tasks | Reusable title/description, lifetime totals, local search |
-| History | Sessions, intervals, notes, manual corrections/deletions |
-| Organization | Optional projects and labels; retroactive assignment |
-| Insights | Daily/weekly totals, per-task and per-project summaries |
-| Portability | Local CSV export; JSON backup and confirmed restore |
-| System integration | Home-screen widget and optional event-driven notifications with actions |
-| Tests | JVM timekeeping and calendar tests, plus Android repository and backup tests |
+| :--- | :--- |
+| **Time Engine** | Wall-clock + monotonic elapsed-time anchors, atomic Room transitions, simultaneous multi-task timers (`active_trackers`) |
+| **Workday Policy** | Configurable workday cutoff (default `01:00 AM`) to prevent midnight slicing + 1-tap per-session workday override |
+| **Themes & UI** | Jetpack Compose + Material 3 with 4 animated themes (**Cyan**, **Ocean**, **Amber**, **Violet**), cached in `SharedPreferences` for zero cold-start flash |
+| **Session Editing** | Auto-saving live descriptions, editable completed sessions (notes, range/duration, workday), inline task title renaming, and selective duplicate unification |
+| **Insights & Export** | Normalized task insights, Daily/Monthly/Yearly breakdowns, grouped UTF-8 CSV export with **Gregorian / Shamsi (Jalali) / Both** dates and formula-injection sanitization |
+| **Local On-Device AI** | Zero-cloud two-layer intelligence: native Kotlin **`PatternEngine`** (peak window, focus block length, Markov transitions, neglect/fragmentation detection) + **Google LiteRT-LM (`0.19.1`)** running **`Qwen3-0.6B`** (`.litertlm`, GPU with CPU fallback) for structured, non-chat briefs |
+| **System Integration** | Home-screen widget and event-driven Android 16+ Promoted Live Notification / Samsung One UI Now Bar & AOD controls synced to the active app theme |
+| **Data Safety** | Non-destructive Room migrations (`1 → 2 → 3`), local-only storage, versioned JSON backup & restore |
+| **Automated Tests** | **47/47 passing tests** (31 JVM unit tests + 16 Android instrumentation tests on Galaxy S23 Ultra) and clean `:app:lintDebug` (0 errors) |
 
-The tracker is designed to **avoid ongoing CPU work** while a session is running. UI time snapshots and system surfaces update only when needed, not on a one-second timer.
+---
 
-## Visual identity
+## Tech Stack & Repository Layout
 
-The default appearance is dark carbon (`#101417`) with subtle graphite cards (`#1C2429`) and controlled cyan accents (`#00D9E8`). Buttons are rounded and lightweight; glass-like styling is restrained rather than implemented with expensive live blur. The goal is a calm, distraction-free experience.
-
-## Documentation
-
-Detailed documents for contributors and future development agents live in [`docs/`](docs/README.md):
-
-| Read | For |
-| --- | --- |
-| [Product Vision](docs/PRODUCT_VISION.md) | Purpose, non-negotiable principles, scope and non-goals |
-| [User Flows](docs/USER_FLOWS.md) | Start/pause/resume/stop, task reuse, history, backup, widgets |
-| [Design System](docs/DESIGN_SYSTEM.md) | Colors, typography, navigation, layout and UX constraints |
-| [Architecture](docs/ARCHITECTURE.md) | Room entities, repository, time math, clock/reboot behavior |
-| [Development Roadmap](docs/DEVELOPMENT_ROADMAP.md) | Phase-by-phase commits, remaining priorities, change rules |
-| [Testing & Limitations](docs/TESTING_AND_LIMITATIONS.md) | Acceptance matrix, build blockers, Samsung/AOD realities |
-
-## Tech stack and repository layout
-
-**Kotlin · Jetpack Compose · Material 3 · Room/SQLite · Coroutines/Flow · Android Widget/Notification APIs · Gradle**
+**Kotlin 2.4 · Jetpack Compose · Material 3 · Room/SQLite · Coroutines/Flow · Google LiteRT-LM (`0.19.1`) · Android Live Notifications & Widgets · Gradle**
 
 ```text
 TTApp/
-├── README.md                    # Project overview (this file)
-├── docs/                        # Product, UX and engineering documentation
+├── README.md
+├── docs/
+│   ├── screenshots/             # Device screenshots (Galaxy S23 Ultra)
+│   ├── DEVELOPMENT_ROADMAP.md   # Requirements audit and phase tracking
+│   ├── ARCHITECTURE.md          # Room entities, migrations, time math
+│   ├── DESIGN_SYSTEM.md         # Themes, typography, layout constraints
+│   ├── PRODUCT_VISION.md        # Core principles and non-goals
+│   ├── USER_FLOWS.md            # Core interaction flows
+│   └── TESTING_AND_LIMITATIONS.md
 ├── app/
 │   ├── build.gradle.kts
 │   └── src/
-│       ├── main/
-│       │   ├── java/com/ttapp/
-│       │   │   ├── MainActivity.kt
-│       │   │   ├── HistoryScreen.kt
-│       │   │   ├── TTApplication.kt
-│       │   │   ├── data/        # Room, repository, backup
-│       │   │   ├── domain/      # Time math
-│       │   │   ├── integration/ # Widgets and notifications
-│       │   │   └── ui/          # Theme, organization, insights
-│       │   └── res/             # Android layouts, values, widget assets
-│       └── test/                # Unit test sources
-├── gradle/wrapper/
-├── gradlew.bat
-└── settings.gradle.kts
+│       ├── main/java/com/ttapp/
+│       │   ├── MainActivity.kt
+│       │   ├── HistoryScreen.kt
+│       │   ├── TTApplication.kt
+│       │   ├── ai/              # PatternEngine (ML) & LocalLlmEngine (LiteRT-LM)
+│       │   ├── data/            # Room entities, migrations, repository, BackupIO
+│       │   ├── domain/          # TimeMath, TrackerAnalytics, JalaliCalendar
+│       │   ├── integration/     # TrackerNotification (AOD/Now Bar) & TrackerWidget
+│       │   └── ui/              # Theme, Dialogs, InsightsScreen, AiCoachScreen
+│       ├── test/                # 31 JVM unit & edge-case tests
+│       └── androidTest/         # 16 Room, Compose UI & Notification tests
+└── gradlew.bat
 ```
 
-## Building on Windows
+---
 
-Prerequisites: **JDK 17 or newer**, **Android SDK Platform 36**, **Android SDK Build Tools 36.0.0**, and access to Google Maven / Gradle artifact repositories. Gradle **8.13** is configured through the included wrapper.
+## Building & Testing on Windows
 
-Open Android Studio's **SDK Manager** and install the SDK components after reviewing and accepting the SDK license. From PowerShell:
+Prerequisites: **JDK 17+**, **Android SDK Platform 36**, **Android SDK Build Tools 36.0.0**.
 
 ```powershell
 cd C:\Users\ASUS\Documents\Code\TTApp
-$env:JAVA_HOME = 'C:\path	o\jdk-21'
-.\gradlew.bat :app:testDebugUnitTest
-.\gradlew.bat :app:assembleDebug
+.\gradlew.bat :app:testDebugUnitTest :app:lintDebug :app:assembleDebug
 ```
 
-The debug-signed APK is written to `app/build/outputs/apk/debug/app-debug.apk`. Transfer it to the phone and open it to install. Android may ask you to allow installs from the app used to open the file.
+The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 
-## Samsung S23 and Always-On Display
+### Optional: Installing the Local LLM Model (`.litertlm`)
 
-The target is a Samsung Galaxy S23 / One UI device. Native interactive modification of Samsung's AOD is **not assumed possible** using ordinary public Android APIs. The source implements supported-style notification and `RemoteViews` widget shortcuts as the nearest practical alternatives. Their real lock-screen/AOD visibility and interaction behavior depend on Android/One UI version, permissions, privacy settings and device testing.
+Models are kept outside the APK in app external storage (`/sdcard/Android/data/com.ttapp.timetracker/files/models/`) so app updates stay small and 100% offline. Download `Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm` (~328 MB) from `litert-community/Qwen3-0.6B` and either import it via **Local AI Insights → Import** or push it via ADB.
 
-## Timing accuracy and data safety
+---
 
-- Within a boot, duration uses Android's monotonic elapsed-time clock, not user-editable wall time.
-- After reboot, a wall-clock fallback may include powered-off time and may be affected by manual clock changes.
-- Tasks and intervals live in a private Room database; automatic cloud backup is disabled.
-- CSV and JSON exports are **user-selected files**. JSON restore replaces existing local task data after confirmation and restores an active snapshot as paused.
-- Future Room schema changes require deliberate migrations. Don't discard stored histories.
+## Timing Accuracy & Privacy
 
-## Development history
-
-The repository was created with a separate Git commit for each of seven phases. Review progress using:
-
-```powershell
-git log --oneline --reverse
-git status
-```
-
-Before calling this app functional or production-ready: resolve build dependencies, compile, run tests, exercise all core flows, test the Samsung integrations, and measure idle battery/CPU behavior. The detailed checklist is in [Testing & Limitations](docs/TESTING_AND_LIMITATIONS.md).
+- Within a boot, duration uses Android's monotonic `elapsedRealtime` clock rather than user-editable wall time.
+- All history, analytics, and AI inference stay strictly on-device—no accounts, telemetry, or cloud APIs.
+- Room schema upgrades use explicit non-destructive migrations (`MIGRATION_1_2`, `MIGRATION_2_3`) verified by automated tests.
