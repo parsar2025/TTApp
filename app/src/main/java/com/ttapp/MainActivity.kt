@@ -106,6 +106,7 @@ fun TTApp(repo: TrackerRepository, currentTheme: TTThemeId = TTThemeId.CYAN) {
     var tab by remember { mutableIntStateOf(0) }
     var newMode by remember { mutableStateOf(false) }
     var insights by remember { mutableStateOf(false) }
+    var aiCoach by remember { mutableStateOf(false) }
     var historyId by remember { mutableStateOf<Long?>(null) }
 
     // Focused active tracker id on Stopwatch (null when starting a brand-new / non-active task)
@@ -461,10 +462,10 @@ fun TTApp(repo: TrackerRepository, currentTheme: TTThemeId = TTThemeId.CYAN) {
                 tonalElevation = 0.dp
             ) {
                 NavigationBarItem(
-                    selected = tab == 0 && !insights && historyId == null,
+                    selected = tab == 0 && !insights && !aiCoach && historyId == null,
                     onClick = {
                         scope.launch { flushCurrentDescription() }
-                        tab = 0; historyId = null; insights = false; selectedHomeGroupKeys = emptySet()
+                        tab = 0; historyId = null; insights = false; aiCoach = false; selectedHomeGroupKeys = emptySet()
                     },
                     icon = { Icon(Icons.Rounded.Timer, "Time Tracker") },
                     label = {
@@ -476,10 +477,10 @@ fun TTApp(repo: TrackerRepository, currentTheme: TTThemeId = TTThemeId.CYAN) {
                     colors = navItemColors
                 )
                 NavigationBarItem(
-                    selected = tab == 1 && !insights && historyId == null,
+                    selected = tab == 1 && !insights && !aiCoach && historyId == null,
                     onClick = {
                         scope.launch { flushCurrentDescription() }
-                        tab = 1; historyId = null; insights = false; selectedHomeGroupKeys = emptySet()
+                        tab = 1; historyId = null; insights = false; aiCoach = false; selectedHomeGroupKeys = emptySet()
                     },
                     icon = { Icon(Icons.Rounded.Home, "Home") },
                     label = { Text("Home") },
@@ -494,7 +495,24 @@ fun TTApp(repo: TrackerRepository, currentTheme: TTThemeId = TTThemeId.CYAN) {
                 .padding(padding)
                 .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
-            if (insights) {
+            if (aiCoach) {
+                AiCoachScreen(
+                    repo = repo,
+                    onBack = { aiCoach = false },
+                    onStartRecommendedTask = { recommendedTitle ->
+                        aiCoach = false
+                        scope.launch {
+                            val newTrackerId = repo.startByTitle(recommendedTitle, "")
+                            newMode = false
+                            draftTaskId = null
+                            focusedTrackerId = newTrackerId
+                            tab = 0
+                            syncSystem()
+                            requestNotifPermissionIfNeeded()
+                        }
+                    }
+                )
+            } else if (insights) {
                 InsightsScreen(repo, onBack = { insights = false })
             } else if (historyId != null) {
                 HistoryScreen(
@@ -995,6 +1013,9 @@ fun TTApp(repo: TrackerRepository, currentTheme: TTThemeId = TTThemeId.CYAN) {
                             showLogTimeDialog = true
                         }) {
                             Icon(Icons.Rounded.EditCalendar, "Log time", tint = Cyan)
+                        }
+                        IconButton(onClick = { aiCoach = true }) {
+                            Icon(Icons.Rounded.AutoAwesome, "Local AI Coach", tint = Cyan)
                         }
                         IconButton(onClick = { insights = true }) {
                             Icon(Icons.Rounded.BarChart, "Insights", tint = Cyan)
