@@ -2,6 +2,7 @@ package com.ttapp.ai
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.ConversationConfig
@@ -9,6 +10,7 @@ import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.LogSeverity
 import com.google.ai.edge.litertlm.SamplerConfig
+import com.google.ai.edge.litertlm.ThinkingConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -53,18 +55,21 @@ data class CachedBrief(
 
 /**
  * 100% on-device LLM analysis engine backed by Google LiteRT-LM (.litertlm).
- * Supports GPU acceleration on Snapdragon/Adreno with automatic CPU fallback.
- * Models stay outside the APK in app external storage so updates stay small and private.
+ * Supports GPU acceleration on Snapdragon/Adreno with automatic CPU fallback
+ * if GPU init fails or returns empty output.
  */
 object LocalLlmEngine {
     const val DEFAULT_MODEL_FILENAME = "Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm"
+    private const val TAG = "TTAppAI"
     private const val MIN_VALID_BYTES = 50L * 1024L * 1024L // 50 MB sanity floor
     private const val PREFS_NAME = "ttapp_ai_briefs"
+    private const val LEGACY_EMPTY_MARKER = "Not enough pattern signal yet"
 
     private val lock = Mutex()
     private var engine: Engine? = null
     private var loadedPath: String? = null
     private var activeBackendLabel: String = "CPU"
+    private var forceCpuFallback: Boolean = false
 
     fun modelsDir(context: Context): File {
         val base = context.getExternalFilesDir(null) ?: context.filesDir
@@ -88,7 +93,9 @@ object LocalLlmEngine {
     fun getCachedBrief(context: Context, day: LocalDate, mode: AnalysisBriefMode): CachedBrief? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val prefix = "${day}_${mode.key}"
-        val text = prefs.getString("${prefix}_text", null)?.takeIf { it.isNotBlank() } ?: return null
+        val text = prefs.getString("${prefix}_text", null)?.takeIf {
+            it.isNotBlank() && !it.startsWith(LEGACY_EMPTY_MARKER)
+        } ?: return null
         val backend = prefs.getString("${prefix}_backend", "On-Device") ?: "On-Device"
         val model = prefs.getString("${prefix}_model", "Local LLM") ?: "Local LLM"
         return CachedBrief(text = text, backendLabel = backend, modelName = model)
@@ -122,6 +129,7 @@ object LocalLlmEngine {
             }
             if (dest.exists()) dest.delete()
             check(tmp.renameTo(dest)) { "Could not save model file" }
+            forceCpuFallback = false
             unload()
             LocalModelInfo(dest, dest.name, dest.length() / (1024L * 1024L))
         }
@@ -145,43 +153,95 @@ object LocalLlmEngine {
         }
     }
 
+    private fun initEngineLocked(context: Context, model: LocalModelInfo, preferGpu: Boolean): Engine {
+        closeCurrentLocked()
+        Engine.setNativeMinLogSeverity(LogSeverity.ERROR)
+        val cacheDir = context.cacheDir.absolutePath
+
+        if (preferGpu) {
+            val gpuAttempt = runCatching {
+                val cfg = EngineConfig(
+                    modelPath = model.file.absolutePath,
+                    backend = Backend.GPU(),
+                    maxNumTokens = 2048,
+                    cacheDir = cacheDir
+                )
+                val e = Engine(cfg)
+                e.initialize()
+                e
+            }
+            val gpuEngine = gpuAttempt.getOrNull()
+            if (gpuEngine != null) {
+                activeBackendLabel = "GPU"
+                engine = gpuEngine
+                loadedPath = model.file.absolutePath
+                return gpuEngine
+            } else {
+                Log.w(TAG, "GPU init failed, falling back to CPU", gpuAttempt.exceptionOrNull())
+            }
+        }
+
+        val cpuCfg = EngineConfig(
+            modelPath = model.file.absolutePath,
+            backend = Backend.CPU(),
+            maxNumTokens = 2048,
+            cacheDir = cacheDir
+        )
+        val cpuEngine = Engine(cpuCfg)
+        cpuEngine.initialize()
+        activeBackendLabel = "CPU"
+        engine = cpuEngine
+        loadedPath = model.file.absolutePath
+        return cpuEngine
+    }
+
     private fun ensureEngineLocked(context: Context, model: LocalModelInfo): Engine {
         val current = engine
         if (current != null && loadedPath == model.file.absolutePath) {
             return current
         }
-        closeCurrentLocked()
-        Engine.setNativeMinLogSeverity(LogSeverity.ERROR)
-        val cacheDir = context.cacheDir.absolutePath
+        return initEngineLocked(context, model, preferGpu = !forceCpuFallback)
+    }
 
-        // Try GPU first for Snapdragon speed; fall back cleanly to CPU if GPU ops/driver unavailable.
-        val gpuAttempt = runCatching {
-            val cfg = EngineConfig(
-                modelPath = model.file.absolutePath,
-                backend = Backend.GPU(),
-                cacheDir = cacheDir
-            )
-            val e = Engine(cfg)
-            e.initialize()
-            e
-        }
-        val initialized = gpuAttempt.getOrNull()?.also {
-            activeBackendLabel = "GPU"
-        } ?: run {
-            val cfg = EngineConfig(
-                modelPath = model.file.absolutePath,
-                backend = Backend.CPU(),
-                cacheDir = cacheDir
-            )
-            val e = Engine(cfg)
-            e.initialize()
-            activeBackendLabel = "CPU"
-            e
+    private fun runPromptOnce(eng: Engine, mode: AnalysisBriefMode, groundedStats: String): String {
+        val systemPrompt =
+            "You are TTApp's private on-device behavioral analyst. " +
+                "Never chat, greet, or ask follow-up questions. " +
+                "Output only concise, practical bullet points strictly grounded in the provided local stats. " +
+                "Never invent tasks or numbers."
+
+        val convConfig = ConversationConfig(
+            systemInstruction = Contents.of(systemPrompt),
+            samplerConfig = SamplerConfig(topK = 20, topP = 0.9, temperature = 0.35),
+            extraContext = mapOf("enable_thinking" to false),
+            maxOutputToken = 384,
+            thinkingConfig = ThinkingConfig(enableThinking = false)
+        )
+
+        val userPrompt = buildString {
+            appendLine(groundedStats.trim())
+            appendLine()
+            appendLine("Task: ${mode.instruction}")
         }
 
-        engine = initialized
-        loadedPath = model.file.absolutePath
-        return initialized
+        val message = eng.createConversation(convConfig).use { conversation ->
+            conversation.sendMessage(userPrompt)
+        }
+
+        val rawContent = message.toString()
+        val channelFallback = if (rawContent.isBlank()) {
+            message.channels.values.firstOrNull { it.isNotBlank() }.orEmpty()
+        } else ""
+
+        Log.d(
+            TAG,
+            "backend=$activeBackendLabel mode=${mode.key} contentLen=${rawContent.length} channels=${message.channels.keys}"
+        )
+
+        return (rawContent.ifBlank { channelFallback })
+            .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("<think>[\\s\\S]*$", RegexOption.IGNORE_CASE), "")
+            .trim()
     }
 
     suspend fun generateBrief(
@@ -191,38 +251,23 @@ object LocalLlmEngine {
         groundedStats: String
     ): CachedBrief = withContext(Dispatchers.IO) {
         val model = findInstalledModel(context)
-            ?: error("No .litertlm model found. Push or import Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm first.")
+            ?: error("No .litertlm model found. Push or import $DEFAULT_MODEL_FILENAME first.")
 
         lock.withLock {
             val eng = ensureEngineLocked(context, model)
-            val systemPrompt =
-                "You are TTApp's private on-device behavioral analyst. " +
-                    "Never chat, greet, or ask follow-up questions. " +
-                    "Output only concise, practical bullet points strictly grounded in the provided local stats. " +
-                    "Never invent tasks or numbers."
+            var cleaned = runPromptOnce(eng, mode, groundedStats)
 
-            val convConfig = ConversationConfig(
-                systemInstruction = Contents.of(systemPrompt),
-                samplerConfig = SamplerConfig(topK = 20, topP = 0.9, temperature = 0.35)
-            )
-
-            // Disable Qwen3 chain-of-thought preamble with /no_think for fast, direct structured bullets.
-            val userPrompt = buildString {
-                appendLine("/no_think")
-                appendLine(groundedStats.trim())
-                appendLine()
-                appendLine("Task: ${mode.instruction}")
+            // If GPU returned empty/EOS (e.g. driver quirk with dynamic INT4 ops), automatically retry on CPU.
+            if (cleaned.isBlank() && activeBackendLabel == "GPU") {
+                Log.w(TAG, "GPU returned empty output for ${model.name}; switching to CPU backend and retrying.")
+                forceCpuFallback = true
+                val cpuEng = initEngineLocked(context, model, preferGpu = false)
+                cleaned = runPromptOnce(cpuEng, mode, groundedStats)
             }
 
-            val rawText = eng.createConversation(convConfig).use { conversation ->
-                conversation.sendMessage(userPrompt).toString()
+            if (cleaned.isBlank()) {
+                error("Model produced an empty response on $activeBackendLabel. Try swapping to Qwen3-0.6B.litertlm (INT8).")
             }
-
-            // Strip any residual <think>...</think> blocks if a reasoning model emits them.
-            val cleaned = rawText
-                .replace(Regex("<think>[\\s\\S]*?</think>", RegexOption.IGNORE_CASE), "")
-                .trim()
-                .ifBlank { "Not enough pattern signal yet — track a few more sessions and try again." }
 
             val brief = CachedBrief(
                 text = cleaned,
