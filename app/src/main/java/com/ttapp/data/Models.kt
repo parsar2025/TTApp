@@ -1,6 +1,8 @@
 package com.ttapp.data
 
 import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "projects")
@@ -43,7 +45,10 @@ data class WorkSessionEntity(
     val taskId: Long,
     val startedAt: Long,
     val endedAt: Long? = null,
-    val notes: String = ""
+    val notes: String = "",
+    val workDayOverride: String? = null,
+    val isManual: Boolean = false,
+    val hasTimeRange: Boolean = true
 )
 
 @Entity(tableName = "intervals", foreignKeys = [
@@ -60,7 +65,7 @@ data class TimeIntervalEntity(
     val notes: String = ""
 )
 
-/** A singleton, transactionally persisted; no ticking background process. */
+/** Legacy singleton table kept for seamless v1->v2 compatibility; primary active timers live in [ActiveTrackerEntity]. */
 @Entity(tableName = "tracking")
 data class TrackingEntity(
     @PrimaryKey val id: Int = 1,
@@ -70,6 +75,34 @@ data class TrackingEntity(
     val startWallMs: Long = 0,
     val startElapsedMs: Long = 0,
     val startBootId: Int = -1
+)
+
+/** Supports multiple simultaneous running/paused timers without stopping one another. */
+@Entity(
+    tableName = "active_trackers",
+    foreignKeys = [
+        ForeignKey(entity = TaskEntity::class, parentColumns = ["id"], childColumns = ["taskId"], onDelete = ForeignKey.CASCADE),
+        ForeignKey(entity = WorkSessionEntity::class, parentColumns = ["id"], childColumns = ["sessionId"], onDelete = ForeignKey.CASCADE)
+    ],
+    indices = [Index("taskId"), Index("sessionId", unique = true)]
+)
+data class ActiveTrackerEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val taskId: Long,
+    val sessionId: Long,
+    val running: Boolean = false,
+    val startWallMs: Long = 0,
+    val startElapsedMs: Long = 0,
+    val startBootId: Int = -1,
+    val lastInteractedAt: Long = 0
+)
+
+@Entity(tableName = "app_settings")
+data class AppSettingsEntity(
+    @PrimaryKey val id: Int = 1,
+    val dayCutoffHour: Int = 1,
+    val dayCutoffMinute: Int = 0,
+    val themeId: String = "CYAN"
 )
 
 data class TaskTotal(val taskId: Long, val totalMs: Long)
@@ -93,6 +126,31 @@ interface TrackerDao {
     suspend fun tracking(): TrackingEntity?
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun setTracking(item: TrackingEntity)
 
+    @Query("SELECT * FROM active_trackers ORDER BY running DESC, lastInteractedAt DESC, id DESC")
+    fun activeTrackersFlow(): Flow<List<ActiveTrackerEntity>>
+    @Query("SELECT * FROM active_trackers ORDER BY running DESC, lastInteractedAt DESC, id DESC")
+    suspend fun allActiveTrackers(): List<ActiveTrackerEntity>
+    @Query("SELECT * FROM active_trackers WHERE id = :id")
+    suspend fun activeTracker(id: Long): ActiveTrackerEntity?
+    @Query("SELECT * FROM active_trackers WHERE taskId = :taskId ORDER BY lastInteractedAt DESC, id DESC LIMIT 1")
+    suspend fun activeTrackerForTask(taskId: Long): ActiveTrackerEntity?
+    @Query("SELECT * FROM active_trackers WHERE sessionId = :sessionId LIMIT 1")
+    suspend fun activeTrackerForSession(sessionId: Long): ActiveTrackerEntity?
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun insertActiveTracker(item: ActiveTrackerEntity): Long
+    @Update suspend fun updateActiveTracker(item: ActiveTrackerEntity)
+    @Query("DELETE FROM active_trackers WHERE id = :id") suspend fun deleteActiveTracker(id: Long)
+    @Query("DELETE FROM active_trackers WHERE sessionId = :sessionId") suspend fun deleteActiveTrackerBySession(sessionId: Long)
+    @Query("DELETE FROM active_trackers WHERE taskId = :taskId") suspend fun deleteActiveTrackersForTask(taskId: Long)
+    @Query("UPDATE active_trackers SET taskId = :targetTaskId WHERE taskId = :sourceTaskId")
+    suspend fun reassignActiveTrackers(sourceTaskId: Long, targetTaskId: Long)
+    @Query("DELETE FROM active_trackers") suspend fun clearActiveTrackers()
+
+    @Query("SELECT * FROM app_settings WHERE id = 1")
+    fun settingsFlow(): Flow<AppSettingsEntity?>
+    @Query("SELECT * FROM app_settings WHERE id = 1")
+    suspend fun settings(): AppSettingsEntity?
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun setSettings(item: AppSettingsEntity)
+
     @Insert suspend fun insertSession(item: WorkSessionEntity): Long
     @Update suspend fun updateSession(item: WorkSessionEntity)
     @Query("SELECT * FROM sessions WHERE id = :id") suspend fun session(id: Long): WorkSessionEntity?
@@ -106,6 +164,8 @@ interface TrackerDao {
     suspend fun sessionCountForTask(taskId: Long): Int
     @Query("UPDATE sessions SET taskId = :targetTaskId WHERE taskId = :sourceTaskId")
     suspend fun reassignSessions(sourceTaskId: Long, targetTaskId: Long)
+    @Query("SELECT * FROM sessions ORDER BY startedAt DESC")
+    fun sessionsFlow(): Flow<List<WorkSessionEntity>>
     @Query("SELECT * FROM sessions ORDER BY startedAt DESC")
     suspend fun allSessions(): List<WorkSessionEntity>
     @Query("DELETE FROM sessions WHERE id = :id") suspend fun deleteSession(id: Long)
@@ -123,6 +183,8 @@ interface TrackerDao {
     suspend fun intervalsForTask(taskId: Long): List<TimeIntervalEntity>
     @Query("UPDATE intervals SET taskId = :targetTaskId WHERE taskId = :sourceTaskId")
     suspend fun reassignIntervals(sourceTaskId: Long, targetTaskId: Long)
+    @Query("DELETE FROM intervals WHERE sessionId = :sessionId")
+    suspend fun deleteIntervalsForSession(sessionId: Long)
     @Query("SELECT * FROM intervals ORDER BY startedAt ASC") suspend fun allIntervals(): List<TimeIntervalEntity>
     @Query("SELECT * FROM intervals ORDER BY startedAt ASC") fun intervalsFlow(): Flow<List<TimeIntervalEntity>>
     @Query("DELETE FROM intervals WHERE id = :id") suspend fun deleteInterval(id: Long)
@@ -157,10 +219,90 @@ interface TrackerDao {
     @Query("DELETE FROM projects") suspend fun clearProjects()
 }
 
-@Database(entities = [
-    TaskEntity::class, ProjectEntity::class, LabelEntity::class,
-    TaskLabelEntity::class, WorkSessionEntity::class, TimeIntervalEntity::class, TrackingEntity::class
-], version = 1, exportSchema = false)
+@Database(
+    entities = [
+        TaskEntity::class,
+        ProjectEntity::class,
+        LabelEntity::class,
+        TaskLabelEntity::class,
+        WorkSessionEntity::class,
+        TimeIntervalEntity::class,
+        TrackingEntity::class,
+        ActiveTrackerEntity::class,
+        AppSettingsEntity::class
+    ],
+    version = 3,
+    exportSchema = false
+)
 abstract class TrackerDatabase : RoomDatabase() {
     abstract fun dao(): TrackerDao
+
+    companion object {
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `app_settings` ADD COLUMN `themeId` TEXT NOT NULL DEFAULT 'CYAN'")
+            }
+        }
+
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `sessions` ADD COLUMN `workDayOverride` TEXT")
+                db.execSQL("ALTER TABLE `sessions` ADD COLUMN `isManual` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `sessions` ADD COLUMN `hasTimeRange` INTEGER NOT NULL DEFAULT 1")
+                db.execSQL(
+                    """
+                    UPDATE `sessions`
+                    SET `notes` = (SELECT `description` FROM `tasks` WHERE `tasks`.`id` = `sessions`.`taskId`)
+                    WHERE `notes` = ''
+                      AND EXISTS (
+                          SELECT 1 FROM `tasks`
+                          WHERE `tasks`.`id` = `sessions`.`taskId` AND `description` != ''
+                      )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `active_trackers` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `taskId` INTEGER NOT NULL,
+                        `sessionId` INTEGER NOT NULL,
+                        `running` INTEGER NOT NULL,
+                        `startWallMs` INTEGER NOT NULL,
+                        `startElapsedMs` INTEGER NOT NULL,
+                        `startBootId` INTEGER NOT NULL,
+                        `lastInteractedAt` INTEGER NOT NULL,
+                        FOREIGN KEY(`taskId`) REFERENCES `tasks`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`sessionId`) REFERENCES `sessions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_active_trackers_taskId` ON `active_trackers` (`taskId`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_active_trackers_sessionId` ON `active_trackers` (`sessionId`)")
+                db.execSQL(
+                    """
+                    INSERT INTO `active_trackers` (
+                        `taskId`, `sessionId`, `running`, `startWallMs`, `startElapsedMs`, `startBootId`, `lastInteractedAt`
+                    )
+                    SELECT `taskId`, `sessionId`, `running`, `startWallMs`, `startElapsedMs`, `startBootId`, `startWallMs`
+                    FROM `tracking`
+                    WHERE `taskId` IS NOT NULL AND `sessionId` IS NOT NULL
+                      AND EXISTS (SELECT 1 FROM `tasks` WHERE `tasks`.`id` = `tracking`.`taskId`)
+                      AND EXISTS (SELECT 1 FROM `sessions` WHERE `sessions`.`id` = `tracking`.`sessionId`)
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `app_settings` (
+                        `id` INTEGER PRIMARY KEY NOT NULL,
+                        `dayCutoffHour` INTEGER NOT NULL,
+                        `dayCutoffMinute` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "INSERT OR IGNORE INTO `app_settings` (`id`, `dayCutoffHour`, `dayCutoffMinute`) VALUES (1, 1, 0)"
+                )
+            }
+        }
+    }
 }

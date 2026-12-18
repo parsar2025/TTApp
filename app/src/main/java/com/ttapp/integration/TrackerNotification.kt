@@ -16,6 +16,7 @@ import com.ttapp.MainActivity
 import com.ttapp.R
 import com.ttapp.TTApplication
 import com.ttapp.domain.TimeMath
+import com.ttapp.ui.TTThemeId
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
@@ -26,6 +27,10 @@ object TrackerNotification {
     const val CHANNEL = "tracking_live"
     private const val LEGACY_CHANNEL = "tracking_state"
     const val TRACKING_ID = 20
+
+    internal val ACCENT_COLOR: Int get() = TTThemeId.CYAN.notifAccentColor
+    internal val CHIP_BG_COLOR: Int get() = TTThemeId.CYAN.notifChipBgColor
+
     private val updates = Mutex()
     private var revision = 0L
 
@@ -35,10 +40,10 @@ object TrackerNotification {
         nm.createNotificationChannel(
             NotificationChannel(
                 CHANNEL,
-                "Live stopwatch",
+                "Live time tracker",
                 NotificationManager.IMPORTANCE_DEFAULT
             ).apply {
-                description = "Session status for lock screen, Now Bar, and Always-On Display without a ticking timer"
+                description = "Session status for lock screen, Now Bar, and Always-On Display"
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
                 setSound(null, null)
                 enableVibration(false)
@@ -103,11 +108,20 @@ object TrackerNotification {
         title: String,
         elapsedMs: Long,
         running: Boolean,
-        revealElapsed: Boolean
+        revealElapsed: Boolean,
+        extraActiveCount: Int = 0,
+        appTheme: TTThemeId = TTThemeId.CYAN
     ): Notification {
+        val extraSuffix = if (extraActiveCount > 0) " · +$extraActiveCount running" else ""
         val text = when {
-            revealElapsed -> "Elapsed ${TimeMath.format(elapsedMs)}"
-            running -> "Running"
+            revealElapsed -> "Elapsed ${TimeMath.format(elapsedMs)}$extraSuffix"
+            running -> "Running$extraSuffix"
+            else -> "Paused$extraSuffix"
+        }
+        val criticalText = when {
+            revealElapsed -> TimeMath.format(elapsedMs)
+            extraActiveCount > 0 -> "${extraActiveCount + 1} live"
+            running -> "Live"
             else -> "Paused"
         }
         val open = PendingIntent.getActivity(
@@ -117,13 +131,16 @@ object TrackerNotification {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val accentColor = appTheme.notifAccentColor
+        val chipBgColor = appTheme.notifChipBgColor
+
         val nowBarExtras = Bundle().apply {
             putInt("android.ongoingActivityNoti.style", 1)
             putString("android.ongoingActivityNoti.primaryInfo", title)
             putString("android.ongoingActivityNoti.secondaryInfo", text)
             putString("android.ongoingActivityNoti.nowbarPrimaryInfo", title)
             putString("android.ongoingActivityNoti.nowbarSecondaryInfo", text)
-            putInt("android.ongoingActivityNoti.chipBgColor", 0xff00d9e8.toInt())
+            putInt("android.ongoingActivityNoti.chipBgColor", chipBgColor)
             putParcelable(
                 "android.ongoingActivityNoti.chipIcon",
                 Icon.createWithResource(context, R.drawable.ic_tracking)
@@ -139,12 +156,12 @@ object TrackerNotification {
         fun createBuilder(): NotificationCompat.Builder =
             NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_tracking)
-                .setColor(0xff00d9e8.toInt())
+                .setColor(accentColor)
                 .setContentTitle(title)
                 .setContentText(text)
                 .setShowWhen(false)
                 .setUsesChronometer(false)
-                .setShortCriticalText(null)
+                .setShortCriticalText(criticalText)
                 .setContentIntent(open)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setCategory(Notification.CATEGORY_STOPWATCH)
@@ -179,19 +196,24 @@ object TrackerNotification {
         val manager = NotificationManagerCompat.from(context)
         if (!allowed(context)) return
         val repo = (context.applicationContext as TTApplication).repository
-        val state = repo.dao.tracking()
-        if (state?.taskId == null) {
+        val trackers = repo.dao.allActiveTrackers()
+        val primary = trackers.firstOrNull()
+        if (primary == null) {
             manager.cancel(TRACKING_ID)
             return
         }
-        val title = repo.dao.task(state.taskId)?.title ?: "Time tracking"
-        val elapsedMs = if (revealElapsed) repo.checkTime().sessionMs else 0L
+        val title = repo.dao.task(primary.taskId)?.title ?: "Time tracking"
+        val elapsedMs = if (revealElapsed) repo.checkTime(primary.id).sessionMs else 0L
+        val extraCount = (trackers.size - 1).coerceAtLeast(0)
+        val theme = TTThemeId.fromId(repo.getAppThemeId())
         val notification = buildNotification(
             context = context,
             title = title,
             elapsedMs = elapsedMs,
-            running = state.running,
-            revealElapsed = revealElapsed
+            running = primary.running,
+            revealElapsed = revealElapsed,
+            extraActiveCount = extraCount,
+            appTheme = theme
         )
         post(manager, TRACKING_ID, notification)
     }

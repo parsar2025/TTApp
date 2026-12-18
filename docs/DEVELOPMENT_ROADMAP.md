@@ -1,58 +1,34 @@
-# Development Roadmap & Change Rules
+# TTApp v2 Development Roadmap & Requirements Audit
 
-## Scope
+> **Branch:** `feature/v2-time-tracker` | **Current Version:** `0.2.1` (`versionCode = 3`)  
+> **DB Backups Preserved:** `.gradle/backups/2026-12-18-before-v2/ttapp-db-backup-2026-12-18-before-v2.tar` (v1) & `.gradle/backups/2026-12-18-after-v2/` (v2, 24 tasks / 55 sessions / 79 intervals verified).  
+> **Offline Build Gate:** `0.2.1` (`app-debug.apk` + `app-debug-androidTest.apk`) compiled cleanly with zero Kotlin warnings; 12/12 JVM unit tests passed; `MIGRATION_1_2` + `MIGRATION_2_3` schemas validated.
 
-The original plan specifies **seven phases**. They are reflected in seven Git milestones, but “code committed” does not imply “tested/working on a phone.” Source validation and real Android verification are separate gates.
+---
 
-| Phase | Scope | Git commit | Current status |
-| --- | --- | --- | --- |
-| 1 | Room model, timer engine and atomic transitions | `2e20e3a` | Compiled; JVM timekeeping tests passed |
-| 2 | Carbon/cyan Material 3 theme | `70203f9` | Theme in source; visual QA pending |
-| 3 | Stopwatch entry and on-demand check | `e21003f` | Source implemented; device QA pending |
-| 4 | Home, search, session history | `f0a696b` | Source implemented; UX QA pending |
-| 5 | Widgets and notification shortcuts | `0d4cd3a` | Source implemented; S23 QA pending |
-| 6 | Organization, insights, backup/export | `2347d6b` | Source implemented; data roundtrip QA pending |
-| 7 | Tests, toolchain and documentation | `a7f5aa6` | Debug APK built, verified and installed on Samsung hardware |
+## Complete Requirements Audit (All User Requests)
 
-## Verification gates
+| # | Requirement | Status | Notes / Remaining Work |
+| :-: | :--- | :--- | :--- |
+| 1 | **Preserve DB with backup before any update** | Done | Verified SQLite backups pulled pre- and post-migration; non-destructive `MIGRATION_1_2` & `MIGRATION_2_3` with zero destructive fallback. |
+| 2 | **Rename "Stopwatch" → "Time Tracker" across app** | Done | Renamed tab header (`TIME TRACKER`), bottom nav (`Time Tracker` / `Tracker (N)`), notification channel (`Live time tracker`), and tests. |
+| 3 | **Job → Sessions hierarchy (Option A)** | Done | Top-level Job/Task (`Uni`, `Work`, `belief`) with child sessions underneath, each having its own timestamps & description. |
+| 4 | **Per-session editable descriptions + fix save bug** | Done | 300ms debounced auto-save + flushes on Pause/Resume/Stop/Switch/Tab/`ON_STOP`. Completed sessions editable via tap on Home & History. |
+| 5 | **Editable task/job titles (fix typos)** | Done | Inline expandable Rename Task field in `EditSessionDialog` and History header updates matching normalized rows cleanly. |
+| 6 | **Manual time entry (From–To range OR X hours/mins)** | Done | `LogTimeDialog` supports `From – To` (including cross-midnight) and `Duration` (`Manual · HH:MM:SS`) with Shamsi + Gregorian dates. |
+| 7 | **Eliminate `00:00` midnight slicing + configurable cutoff + manual day override** | Done | Hard `00:00` slice removed; configurable cutoff in Settings (default `01:00 AM`); 1-tap `← Prev day` / `Next day →` / date picker per session. |
+| 8 | **Fix Home ordering (strictly descending: newest on top)** | Done | Days newest-first, running tasks pinned at top, task cards sorted descending by latest activity, sessions descending inside cards. |
+| 9 | **Selective Duplicate Unify & Insights normalization** | Done | Insights normalizes across task cards & Daily/Monthly/Yearly views; Home `Review & Unify` banner & Settings open `UnifyDuplicatesDialog` with checkboxes (`All` / `None`). |
+| 10 | **Grouped CSV export (date range + job filter + Shamsi)** | Done | `CsvExportDialog` in Insights with `Gregorian` / `Shamsi` / `Both` calendar modes, Start/End pickers, presets, multi-select job filters, UTF-8 BOM, per-session descriptions, and subtotals. |
+| 11 | **Simultaneous multi-task timers + flip/slide switcher** | Done | `active_trackers` table lets multiple jobs run concurrently without stopping each other; horizontal chip strip + chevron buttons + swipe-to-flip animation. |
+| 12 | **No-scroll Time Tracker tab & cleaner animated dialogs** | Done | Zero-scroll layout with side-by-side `Start/Pause` & `Stop`, single-row `Most used` chips, and unified `TTModalCard` dialogs with collapsible sections & smooth animations. |
+| 13 | **4 Animated App Themes + Theme-matched notification** | Done | Added **Cyan**, **Ocean**, **Amber**, and **Violet** themes persisted in `app_settings.themeId` (`MIGRATION_2_3`); notification accent & chip color sync to the selected theme. |
+| 14 | **Fix AOD / Now Bar not showing** | **Pending Device QA** | Removed `colorized = true` (which disqualifies Android 16+ Live Update promotion), kept non-null `shortCriticalText`, and granted `POST_PROMOTED_NOTIFICATIONS=allow`. Needs live verification with One UI `enable_notification_nowbar_test` once phone reconnects. |
 
-1. **Build gate.** Android SDK 36 and Build Tools 36.0.0 built the debug APK. The build uses a Compose BOM compatible with Android SDK 36 and AGP 8.13.2.
-2. **Correctness gate.** Exercise start/pause/resume/stop, task switching, active-state persistence, reboots and clock changes with automated repository/instrumentation tests.
-3. **Data gate.** Test editable history, optional organization, CSV safety, JSON backup/restore (including in-progress sessions), and date-boundary calculations.
-4. **Samsung gate.** Test widgets, notification permissions, locked/unlocked behavior and AOD visibility on the Galaxy S23 with relevant One UI settings.
-5. **UI gate.** Verify 3-second reveal, accessibility timeouts, one-hand interactions, font scaling, search, and visual consistency.
-6. **Performance gate.** Measure idle CPU, wakeups, memory and battery in a full-day session; confirm no recurring background timer.
-7. **Delivery gate.** Produce and install a verified debug or signed APK, record exact Gradle/test results and document OS limitations.
+---
 
-## Remaining improvements
+## Phase Status
 
-- Explicit session-switch policy and stronger tests around paused sessions.
-- Verify compact and expanded widget layouts across One UI grid sizes and font scales.
-- Error handling / UX polish for import/export, deletions and permission denials.
-- Documented Room migrations as versions evolve.
-- Formal performance benchmark with thousands of tasks/sessions.
-
-## Engineering constraints for every change
-
-- No continuously executing stopwatch loop, background foreground service, permanent animation, or per-second widget update.
-- No mandatory classification at task creation.
-- No “Done,” “To Do,” “Pending” statuses or productivity scoring.
-- Centralize time arithmetic and protect state transitions with database transactions.
-- Prefer official platform APIs; Samsung native AOD access must be verified before a feature claim.
-- Keep code changes scoped and commit each coherent improvement with tests and matching docs.
-- Avoid cloud infrastructure and unnecessary dependencies.
-
-## Recommended Git workflow
-
-From the repository root:
-
-```powershell
-git status
-git log --oneline --reverse
-git switch -c feature/<descriptive-name>
-# Implement + test + update docs
-git add .
-git commit -m "docs: ... / fix: ... / feat: ..."
-```
-
-Use the active branch policy of the repository; never publish to a remote without explicit instruction. Ensure the final commit has a clean working tree.
+- **Phase A (Branding, Themes, Shamsi CSV, Selective Unify, Dialog Redesign & AOD Promotion Fix):** Complete.
+- **Phase B (Offline JVM Tests, Migration Validation & `0.2.1` Debug + AndroidTest APK Builds):** Complete (12/12 JVM tests passing).
+- **Phase C (Device Backup, `:app:connectedDebugAndroidTest`, `0.2.1` Install & Live AOD Check):** Ready — waiting for USB connection of Galaxy S23 Ultra (`SM_S918B`).

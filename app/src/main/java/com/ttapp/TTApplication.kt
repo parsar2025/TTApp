@@ -9,6 +9,7 @@ import com.ttapp.data.TrackerRepository
 class TTApplication : Application() {
     val database: TrackerDatabase by lazy {
         Room.databaseBuilder(applicationContext, TrackerDatabase::class.java, "ttapp.db")
+            .addMigrations(TrackerDatabase.MIGRATION_1_2, TrackerDatabase.MIGRATION_2_3)
             .build()
     }
     val repository: TrackerRepository by lazy { TrackerRepository(database, AndroidTimeSource(this)) }

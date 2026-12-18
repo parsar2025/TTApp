@@ -8,16 +8,20 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.CallMerge
 import androidx.compose.material.icons.rounded.*
@@ -25,11 +29,16 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.ttapp.data.*
@@ -39,491 +48,924 @@ import com.ttapp.integration.TrackerWidget
 import com.ttapp.ui.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.text.DateFormat
-import java.time.LocalDate
+import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
-import java.util.Date
+import java.util.Locale
+
+private val HOME_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val repository = (application as TTApplication).repository
-        setContent { TTTheme { TTApp(repository) } }
+        setContent {
+            val themeRaw by repository.appThemeId.collectAsStateWithLifecycle(initialValue = "CYAN")
+            val currentTheme = TTThemeId.fromId(themeRaw)
+            TTTheme(themeId = currentTheme) {
+                TTApp(repository, currentTheme = currentTheme)
+            }
+        }
         lifecycleScope.launch { TrackerNotification.sync(this@MainActivity) }
     }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun TTApp(repo: TrackerRepository) {
+fun TTApp(repo: TrackerRepository, currentTheme: TTThemeId = TTThemeId.CYAN) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val accessibility = LocalAccessibilityManager.current
     val notificationPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) scope.launch { TrackerNotification.sync(context) }
     }
+
     suspend fun syncSystem() {
         TrackerWidget.refresh(context)
         TrackerNotification.sync(context)
     }
 
     val tasks by repo.tasks.collectAsStateWithLifecycle(initialValue = emptyList())
-    val savedIntervals by remember(repo) { repo.dao.intervalsFlow() }
-        .collectAsStateWithLifecycle(initialValue = emptyList())
+    val allSessions by repo.sessions.collectAsStateWithLifecycle(initialValue = emptyList())
+    val savedIntervals by repo.intervals.collectAsStateWithLifecycle(initialValue = emptyList())
+    val activeTrackers by repo.activeTrackers.collectAsStateWithLifecycle(initialValue = emptyList())
+    val policy by repo.workdayPolicy.collectAsStateWithLifecycle(initialValue = WorkdayPolicy())
     val labels by repo.dao.labels().collectAsStateWithLifecycle(initialValue = emptyList())
     val projects by repo.dao.projects().collectAsStateWithLifecycle(initialValue = emptyList())
     val assignments by repo.dao.taskLabels().collectAsStateWithLifecycle(initialValue = emptyList())
-    val tracking by repo.tracking.collectAsStateWithLifecycle(initialValue = null)
+
+    val zone = remember { ZoneId.systemDefault() }
+    val allTaskEntities = remember(tasks) { tasks.map { it.task } }
+    val tasksById = remember(allTaskEntities) { allTaskEntities.associateBy { it.id } }
+    val sessionsById = remember(allSessions) { allSessions.associateBy { it.id } }
 
     var tab by remember { mutableIntStateOf(0) }
     var newMode by remember { mutableStateOf(false) }
     var insights by remember { mutableStateOf(false) }
-    var selectedId by remember { mutableStateOf<Long?>(null) }
+    var historyId by remember { mutableStateOf<Long?>(null) }
+
+    // Focused active tracker id on Stopwatch (null when starting a brand-new / non-active task)
+    var focusedTrackerId by remember { mutableStateOf<Long?>(null) }
+    var draftTaskId by remember { mutableStateOf<Long?>(null) }
     var title by remember { mutableStateOf("") }
     var description by remember { mutableStateOf("") }
+    var descriptionSaveState by remember { mutableStateOf("") }
     var shownTime by remember { mutableStateOf<String?>(null) }
     var revealCount by remember { mutableIntStateOf(0) }
-    var historyId by remember { mutableStateOf<Long?>(null) }
     var query by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var sessionStartMs by remember { mutableStateOf<Long?>(null) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
-    var pendingMergeTask by remember { mutableStateOf<TaskEntity?>(null) }
-    var selectedHomeItems by remember { mutableStateOf(setOf<Pair<LocalDate?, Long>>()) }
+    var slideDirection by remember { mutableIntStateOf(1) }
+
+    // Modals & Home multi-selection
+    var showLogTimeDialog by remember { mutableStateOf(false) }
+    var logTimeInitialTitle by remember { mutableStateOf("") }
+    var editingSession by remember { mutableStateOf<ResolvedSession?>(null) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
+    var showUnifyDialog by remember { mutableStateOf(false) }
+    var selectedHomeGroupKeys by remember { mutableStateOf(setOf<String>()) }
     var confirmDeleteSelected by remember { mutableStateOf(false) }
-    var dismissedMergeKeys by remember { mutableStateOf(setOf<String>()) }
 
-    val zone = remember { ZoneId.systemDefault() }
-    val liveInterval = remember(tracking) {
-        val state = tracking
-        if (state?.running == true && state.taskId != null && state.sessionId != null) {
-            val duration = repo.elapsed(state)
-            TimeIntervalEntity(
-                taskId = state.taskId,
-                sessionId = state.sessionId,
-                startedAt = state.startWallMs,
-                endedAt = state.startWallMs + duration,
-                durationMs = duration
-            )
-        } else null
+    // Keep focusedTrackerId aligned with activeTrackers list unless in newMode or draftTaskId
+    val focusedTracker: ActiveTrackerEntity? = remember(activeTrackers, focusedTrackerId, newMode, draftTaskId) {
+        when {
+            newMode || draftTaskId != null -> null
+            focusedTrackerId != null -> activeTrackers.firstOrNull { it.id == focusedTrackerId }
+                ?: activeTrackers.firstOrNull()
+            else -> activeTrackers.firstOrNull()
+        }
     }
-    val effectiveIntervals = remember(savedIntervals, liveInterval) {
-        if (liveInterval == null) savedIntervals else savedIntervals + liveInterval
+    val focusedSession: WorkSessionEntity? = focusedTracker?.let { sessionsById[it.sessionId] }
+    val focusedTask: TaskEntity? = when {
+        focusedTracker != null -> tasksById[focusedTracker.taskId]
+        draftTaskId != null -> tasksById[draftTaskId!!]
+        else -> null
+    }
+    val isNameLocked = focusedTracker != null
+
+    val suggestions = remember(allTaskEntities, savedIntervals, title, repo.minSessionDurationMs) {
+        buildTaskSuggestions(
+            tasks = allTaskEntities,
+            intervals = savedIntervals,
+            query = if (isNameLocked) "" else title,
+            minSessionDurationMs = repo.minSessionDurationMs
+        )
     }
 
-    val taskId = if (newMode) null else selectedId ?: tracking?.taskId
-    val selected = tasks.firstOrNull { it.task.id == taskId }?.task
-    val current = tracking?.taskId == taskId && taskId != null
-    val isNameLocked = selected != null
+    val liveDurations = remember(activeTrackers, savedIntervals) {
+        activeTrackers.filter { it.running }.associate { it.sessionId to repo.elapsed(it) }
+    }
+
+    val resolvedSessions = remember(
+        allTaskEntities, allSessions, savedIntervals, activeTrackers, liveDurations, zone, policy, repo.minSessionDurationMs
+    ) {
+        resolveValidSessions(
+            tasks = allTaskEntities,
+            sessions = allSessions,
+            intervals = savedIntervals,
+            activeTrackers = activeTrackers,
+            liveDurationsBySession = liveDurations,
+            zone = zone,
+            policy = policy,
+            minSessionDurationMs = repo.minSessionDurationMs
+        )
+    }
+
+    val duplicateGroups = remember(allTaskEntities, allSessions) {
+        findDuplicateTaskGroups(allTaskEntities, allSessions)
+    }
+
+    // Immediate description flush helper so notes NEVER get lost
+    suspend fun flushCurrentDescription() {
+        val sid = focusedTracker?.sessionId ?: return
+        val existing = sessionsById[sid]?.notes ?: ""
+        val trimmed = description.trim()
+        if (existing != trimmed) {
+            repo.setSessionNotes(sid, trimmed)
+            descriptionSaveState = "Saved"
+        }
+    }
 
     LaunchedEffect(repo) {
         repo.pruneShortEntries()
         syncSystem()
     }
-    LaunchedEffect(tracking?.sessionId) {
-        sessionStartMs = tracking?.sessionId?.let { repo.dao.session(it)?.startedAt }
-    }
-    LaunchedEffect(selected?.id) {
-        if (selected != null) {
-            title = selected.title
-            description = selected.description
+
+    // Sync title & description when focused tracker or draft task changes
+    LaunchedEffect(focusedTracker?.id, draftTaskId, newMode) {
+        when {
+            focusedTracker != null -> {
+                title = tasksById[focusedTracker.taskId]?.title ?: ""
+                description = sessionsById[focusedTracker.sessionId]?.notes ?: ""
+                descriptionSaveState = ""
+                shownTime = null
+            }
+            draftTaskId != null -> {
+                title = tasksById[draftTaskId!!]?.title ?: ""
+                description = ""
+                descriptionSaveState = ""
+                shownTime = null
+            }
+            newMode -> {
+                descriptionSaveState = ""
+                shownTime = null
+            }
+            else -> {
+                title = ""
+                description = ""
+                descriptionSaveState = ""
+                shownTime = null
+            }
         }
     }
+
+    // Debounced auto-save whenever user types a description for an active session
+    LaunchedEffect(description, focusedTracker?.sessionId) {
+        val sid = focusedTracker?.sessionId ?: return@LaunchedEffect
+        val existing = sessionsById[sid]?.notes ?: ""
+        if (description.trim() == existing) return@LaunchedEffect
+        descriptionSaveState = "Saving…"
+        delay(300L)
+        repo.setSessionNotes(sid, description)
+        descriptionSaveState = "Saved"
+    }
+
+    // Flush description when app moves to background
+    DisposableEffect(lifecycleOwner, focusedTracker?.sessionId, description) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                val sid = focusedTracker?.sessionId
+                val textSnapshot = description
+                if (sid != null) {
+                    scope.launch { repo.setSessionNotes(sid, textSnapshot) }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     LaunchedEffect(statusMessage) {
         if (statusMessage != null) {
-            delay(3500L)
+            delay(3200L)
             statusMessage = null
         }
     }
 
-    suspend fun startOrToggleTask(targetTaskId: Long) {
-        selectedId = targetTaskId
-        newMode = false
-        if (tracking?.running == true && tracking?.taskId == targetTaskId) {
-            repo.pause()
-        } else {
-            repo.start(targetTaskId)
-        }
-        syncSystem()
+    fun requestNotifPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-        shownTime = null
     }
 
-    val mergeCandidate = pendingMergeTask
-    if (mergeCandidate != null) {
-        AlertDialog(
-            onDismissRequest = { pendingMergeTask = null },
-            title = { Text("Merge with today's task?") },
-            text = {
-                Text(
-                    "\"${title.trim()}\" matches \"${mergeCandidate.title}\" already tracked today. " +
-                        "Merge into \"${mergeCandidate.title}\" or start as a separate task?"
-                )
+    fun switchToTracker(tracker: ActiveTrackerEntity, direction: Int = 1) {
+        scope.launch {
+            flushCurrentDescription()
+            slideDirection = direction
+            newMode = false
+            draftTaskId = null
+            focusedTrackerId = tracker.id
+            repo.focusTracker(tracker.id)
+            syncSystem()
+        }
+    }
+
+    fun cycleTracker(delta: Int) {
+        if (activeTrackers.size < 2) return
+        val currentIdx = activeTrackers.indexOfFirst { it.id == focusedTracker?.id }.coerceAtLeast(0)
+        val nextIdx = (currentIdx + delta + activeTrackers.size) % activeTrackers.size
+        switchToTracker(activeTrackers[nextIdx], direction = if (delta >= 0) 1 else -1)
+    }
+
+    // Modals
+    if (showLogTimeDialog) {
+        LogTimeDialog(
+            suggestions = buildTaskSuggestions(allTaskEntities, savedIntervals, "", repo.minSessionDurationMs),
+            defaultWorkDay = repo.currentWorkday(zone, policy),
+            policy = policy,
+            zone = zone,
+            initialTitle = logTimeInitialTitle,
+            onDismiss = { showLogTimeDialog = false },
+            onSaveRange = { logTitle, logNotes, startMs, endMs, overrideDay ->
+                showLogTimeDialog = false
+                scope.launch {
+                    repo.logManualRange(logTitle, logNotes, startMs, endMs, overrideDay)
+                    statusMessage = "Logged \"$logTitle\""
+                    syncSystem()
+                }
             },
-            confirmButton = {
-                TextButton(onClick = {
-                    val target = mergeCandidate
-                    pendingMergeTask = null
-                    if (busy) return@TextButton
-                    busy = true
-                    scope.launch {
-                        try {
-                            if (target.description.isBlank() && description.isNotBlank()) {
-                                repo.updateTaskDescription(target.id, description)
-                            }
-                            startOrToggleTask(target.id)
-                            statusMessage = "Merged into \"${target.title}\""
-                        } finally {
-                            busy = false
-                        }
-                    }
-                }) { Text("Merge & Start") }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    pendingMergeTask = null
-                    if (busy) return@TextButton
-                    busy = true
-                    scope.launch {
-                        try {
-                            val id = repo.create(title, description)
-                            startOrToggleTask(id)
-                        } finally {
-                            busy = false
-                        }
-                    }
-                }) { Text("Start separate") }
+            onSaveDuration = { logTitle, logNotes, workDay, durationMs ->
+                showLogTimeDialog = false
+                scope.launch {
+                    repo.logManualDuration(logTitle, logNotes, workDay, durationMs, zone)
+                    statusMessage = "Logged ${TimeMath.format(durationMs)} for \"$logTitle\""
+                    syncSystem()
+                }
             }
         )
     }
 
+    editingSession?.let { entry ->
+        EditSessionDialog(
+            entry = entry,
+            policy = policy,
+            zone = zone,
+            onDismiss = { editingSession = null },
+            onRenameTask = { newTitle ->
+                scope.launch {
+                    val norm = normalizeTaskName(entry.task.title)
+                    val matchingIds = allTaskEntities
+                        .filter { normalizeTaskName(it.title) == norm }
+                        .map { it.id }
+                        .ifEmpty { listOf(entry.task.id) }
+                    for (tid in matchingIds) {
+                        repo.renameTask(tid, newTitle)
+                    }
+                    if (focusedTracker?.taskId in matchingIds) {
+                        title = newTitle
+                    }
+                    syncSystem()
+                }
+            },
+            onSave = { notes, overrideDay, newStart, newEnd, manualDur, hasRange ->
+                editingSession = null
+                scope.launch {
+                    repo.updateSessionDetails(
+                        sessionId = entry.session.id,
+                        notes = notes,
+                        workDayOverride = overrideDay,
+                        newStartMs = newStart,
+                        newEndMs = newEnd,
+                        manualDurationMs = manualDur,
+                        hasTimeRange = hasRange
+                    )
+                    if (focusedTracker?.sessionId == entry.session.id) {
+                        description = notes
+                    }
+                    syncSystem()
+                }
+            },
+            onDelete = {
+                editingSession = null
+                scope.launch {
+                    repo.deleteSession(entry.session.id)
+                    syncSystem()
+                }
+            }
+        )
+    }
+
+    if (showSettingsDialog) {
+        SettingsDialog(
+            currentTheme = currentTheme,
+            policy = policy,
+            duplicateGroupCount = duplicateGroups.size,
+            onDismiss = { showSettingsDialog = false },
+            onSelectTheme = { theme ->
+                scope.launch {
+                    repo.setAppTheme(theme.id)
+                    syncSystem()
+                }
+            },
+            onUpdateCutoff = { h, m ->
+                scope.launch { repo.setWorkdayCutoff(h, m) }
+            },
+            onOpenUnifyDuplicates = {
+                showSettingsDialog = false
+                showUnifyDialog = true
+            }
+        )
+    }
+
+    if (showUnifyDialog) {
+        UnifyDuplicatesDialog(
+            duplicateGroups = duplicateGroups,
+            onDismiss = { showUnifyDialog = false },
+            onConfirmMerge = { selectedNorms ->
+                showUnifyDialog = false
+                scope.launch {
+                    val merged = repo.mergeSelectedDuplicateGroups(selectedNorms)
+                    statusMessage = "Unified $merged duplicate task ${if (merged == 1) "entry" else "entries"}"
+                    syncSystem()
+                }
+            }
+        )
+    }
+
+    // Build Home day groups once so deletion & display share exact same keys
+    val filteredResolvedForHome = remember(resolvedSessions, query, assignments, projects, labels) {
+        val q = query.trim()
+        if (q.isBlank()) resolvedSessions
+        else resolvedSessions.filter { entry ->
+            val tagIds = assignments.filter { it.taskId == entry.task.id }.map { it.labelId }.toSet()
+            entry.task.title.contains(q, ignoreCase = true) ||
+                entry.session.notes.contains(q, ignoreCase = true) ||
+                entry.task.description.contains(q, ignoreCase = true) ||
+                projects.any { it.id == entry.task.projectId && it.name.contains(q, ignoreCase = true) } ||
+                labels.any { it.id in tagIds && it.name.contains(q, ignoreCase = true) }
+        }
+    }
+
+    val homeDayGroups = remember(filteredResolvedForHome, allTaskEntities, allSessions) {
+        buildHomeDayGroups(filteredResolvedForHome, allTaskEntities, allSessions)
+    }
+
     if (confirmDeleteSelected) {
-        val count = selectedHomeItems.size
+        val count = selectedHomeGroupKeys.size
         AlertDialog(
             onDismissRequest = { confirmDeleteSelected = false },
+            containerColor = Graphite,
             title = { Text("Remove selected?") },
-            text = {
-                Text(
-                    "Remove $count selected ${if (count == 1) "item" else "items"} from Home?"
-                )
-            },
+            text = { Text("Remove $count selected ${if (count == 1) "card" else "cards"} and their sessions from Home?") },
             confirmButton = {
                 TextButton(onClick = {
-                    val toDelete = selectedHomeItems.toList()
-                    val activeTaskBeforeDelete = taskId
+                    val keysToDelete = selectedHomeGroupKeys
+                    val sessionIds = homeDayGroups.flatMap { dayGroup ->
+                        dayGroup.taskGroups
+                            .filter { "${it.day}-${it.normalizedName}" in keysToDelete }
+                            .flatMap { tg -> tg.sessions.map { it.session.id } }
+                    }
                     confirmDeleteSelected = false
-                    selectedHomeItems = emptySet()
+                    selectedHomeGroupKeys = emptySet()
                     scope.launch {
-                        repo.deleteHomeItems(toDelete, zone)
-                        if (activeTaskBeforeDelete != null && repo.dao.task(activeTaskBeforeDelete) == null) {
-                            selectedId = null
-                            title = ""
-                            description = ""
-                            shownTime = null
-                        }
+                        repo.deleteSessions(sessionIds)
                         syncSystem()
                     }
                 }) { Text("Remove", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmDeleteSelected = false }) { Text("Cancel") }
+                TextButton(onClick = { confirmDeleteSelected = false }) { Text("Cancel", color = Muted) }
             }
         )
     }
 
-    Scaffold(containerColor = Carbon, bottomBar = {
-        NavigationBar(containerColor = Graphite) {
-            NavigationBarItem(
-                selected = tab == 0,
-                onClick = { tab = 0; historyId = null; insights = false; selectedHomeItems = emptySet() },
-                icon = { Icon(Icons.Rounded.Timer, "Stopwatch") },
-                label = { Text("Stopwatch") }
-            )
-            NavigationBarItem(
-                selected = tab == 1,
-                onClick = { tab = 1; historyId = null; insights = false; selectedHomeItems = emptySet() },
-                icon = { Icon(Icons.Rounded.Home, "Home") },
-                label = { Text("Home") }
-            )
+    val navItemColors = NavigationBarItemDefaults.colors(
+        selectedIconColor = Cyan,
+        selectedTextColor = Cyan,
+        indicatorColor = TealSurface,
+        unselectedIconColor = Muted,
+        unselectedTextColor = Muted
+    )
+
+    Scaffold(
+        containerColor = Carbon,
+        bottomBar = {
+            NavigationBar(
+                containerColor = Graphite,
+                tonalElevation = 0.dp
+            ) {
+                NavigationBarItem(
+                    selected = tab == 0 && !insights && historyId == null,
+                    onClick = {
+                        scope.launch { flushCurrentDescription() }
+                        tab = 0; historyId = null; insights = false; selectedHomeGroupKeys = emptySet()
+                    },
+                    icon = { Icon(Icons.Rounded.Timer, "Time Tracker") },
+                    label = {
+                        Text(
+                            if (activeTrackers.isNotEmpty()) "Tracker (${activeTrackers.size})"
+                            else "Time Tracker"
+                        )
+                    },
+                    colors = navItemColors
+                )
+                NavigationBarItem(
+                    selected = tab == 1 && !insights && historyId == null,
+                    onClick = {
+                        scope.launch { flushCurrentDescription() }
+                        tab = 1; historyId = null; insights = false; selectedHomeGroupKeys = emptySet()
+                    },
+                    icon = { Icon(Icons.Rounded.Home, "Home") },
+                    label = { Text("Home") },
+                    colors = navItemColors
+                )
+            }
         }
-    }) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).padding(20.dp)) {
+    ) { padding ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+        ) {
             if (insights) {
                 InsightsScreen(repo, onBack = { insights = false })
             } else if (historyId != null) {
-                HistoryScreen(repo, historyId!!, onBack = { historyId = null })
+                HistoryScreen(
+                    repo = repo,
+                    taskId = historyId!!,
+                    onBack = { historyId = null },
+                    onMutated = { syncSystem() }
+                )
             } else if (tab == 0) {
+                // =============================================================
+                // NO-SCROLL STOPWATCH SCREEN (Simultaneous Multi-Timer Capable)
+                // =============================================================
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "TIME TRACKER",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = Cyan,
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilledTonalButton(
+                        onClick = {
+                            logTimeInitialTitle = title.trim()
+                            showLogTimeDialog = true
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = Raised,
+                            contentColor = SoftWhite
+                        )
+                    ) {
+                        Icon(Icons.Rounded.EditCalendar, null, modifier = Modifier.size(15.dp), tint = Cyan)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Log", style = MaterialTheme.typography.labelMedium)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    FilledTonalButton(
+                        onClick = {
+                            scope.launch {
+                                flushCurrentDescription()
+                                newMode = true
+                                draftTaskId = null
+                                focusedTrackerId = null
+                                title = ""
+                                description = ""
+                                shownTime = null
+                                statusMessage = null
+                            }
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = TealSurface,
+                            contentColor = Cyan
+                        )
+                    ) {
+                        Icon(Icons.Rounded.Add, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("New task", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+
+                // Active simultaneous timers strip + swipe-to-flip switcher
+                if (activeTrackers.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (activeTrackers.size > 1) {
+                            IconButton(
+                                onClick = { cycleTracker(-1) },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Rounded.ChevronLeft, "Previous timer", tint = Cyan, modifier = Modifier.size(20.dp))
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            activeTrackers.forEach { tr ->
+                                val trTitle = tasksById[tr.taskId]?.title ?: "Task"
+                                val isFocused = focusedTracker?.id == tr.id
+                                FilterChip(
+                                    selected = isFocused,
+                                    onClick = { switchToTracker(tr) },
+                                    leadingIcon = {
+                                        Box(
+                                            Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(if (tr.running) Cyan else Amber)
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            trTitle,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            style = MaterialTheme.typography.labelMedium
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = TealSurface,
+                                        selectedLabelColor = SoftWhite,
+                                        containerColor = Graphite,
+                                        labelColor = Muted
+                                    ),
+                                    border = FilterChipDefaults.filterChipBorder(
+                                        enabled = true,
+                                        selected = isFocused,
+                                        selectedBorderColor = Cyan,
+                                        borderColor = SubtleBorder
+                                    )
+                                )
+                            }
+                        }
+                        if (activeTrackers.size > 1) {
+                            IconButton(
+                                onClick = { cycleTracker(1) },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Rounded.ChevronRight, "Next timer", tint = Cyan, modifier = Modifier.size(20.dp))
+                            }
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                // Main stopwatch body with horizontal swipe-to-flip between simultaneous timers
+                var dragAccum by remember { mutableFloatStateOf(0f) }
                 Column(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    Text("STOPWATCH", style = MaterialTheme.typography.labelLarge, color = Cyan)
-                    Spacer(Modifier.height(14.dp))
-                    Text(
-                        if (tracking?.running == true && current) "Tracking quietly"
-                        else if (current) "Paused"
-                        else if (newMode) "New task"
-                        else "Ready whenever you are",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Muted
-                    )
-                    Spacer(Modifier.height(14.dp))
-                    OutlinedTextField(
-                        value = title,
-                        onValueChange = { if (!isNameLocked) title = it },
-                        readOnly = isNameLocked,
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        label = {
-                            Text(if (isNameLocked) "Task name (locked)" else "What are you working on?")
+                        .pointerInput(activeTrackers.size, focusedTracker?.id) {
+                            if (activeTrackers.size > 1) {
+                                detectHorizontalDragGestures(
+                                    onDragStart = { dragAccum = 0f },
+                                    onHorizontalDrag = { _, dragAmount -> dragAccum += dragAmount },
+                                    onDragEnd = {
+                                        if (dragAccum > 80f) cycleTracker(-1)
+                                        else if (dragAccum < -80f) cycleTracker(1)
+                                    }
+                                )
+                            }
                         },
-                        trailingIcon = if (isNameLocked) {
-                            { Icon(Icons.Rounded.Lock, "Task name locked", tint = Muted) }
-                        } else null,
-                        supportingText = if (isNameLocked) {
-                            { Text("Name is locked. Tap \"New task\" to start a different task.", color = Muted) }
-                        } else null
-                    )
-                    if (!isNameLocked) {
-                        val suggestions = remember(tasks, savedIntervals, title, repo.minSessionDurationMs) {
-                            buildTaskSuggestions(
-                                tasks = tasks.map { it.task },
-                                intervals = savedIntervals,
-                                query = title,
-                                minSessionDurationMs = repo.minSessionDurationMs
-                            ).take(5)
-                        }
-                        val exactSingleMatch = suggestions.size == 1 &&
-                            suggestions.first().title.equals(title.trim(), ignoreCase = true)
-                        if (suggestions.isNotEmpty() && !exactSingleMatch) {
-                            Spacer(Modifier.height(8.dp))
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = Graphite,
-                                border = BorderStroke(1.dp, Cyan.copy(alpha = .35f)),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    AnimatedContent(
+                        targetState = focusedTracker?.id ?: -1L,
+                        transitionSpec = {
+                            if (slideDirection >= 0) {
+                                (slideInHorizontally { it / 4 } + fadeIn()) togetherWith
+                                    (slideOutHorizontally { -it / 4 } + fadeOut())
+                            } else {
+                                (slideInHorizontally { -it / 4 } + fadeIn()) togetherWith
+                                    (slideOutHorizontally { it / 4 } + fadeOut())
+                            }
+                        },
+                        label = "active-timer-flip"
+                    ) { _ ->
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = title,
+                                onValueChange = { if (!isNameLocked) { title = it; draftTaskId = null } },
+                                readOnly = isNameLocked,
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = {
+                                    Text(if (isNameLocked) "Task / Job (active)" else "What are you working on?")
+                                },
+                                trailingIcon = if (isNameLocked) {
+                                    { Icon(Icons.Rounded.Lock, "Task name locked", tint = Muted, modifier = Modifier.size(18.dp)) }
+                                } else null
+                            )
+
+                            // Compact single-row horizontal suggestions (preserves most-used without forcing scroll!)
+                            if (!isNameLocked) {
+                                val topSuggestions = suggestions.take(6)
+                                val exactSingleMatch = topSuggestions.size == 1 &&
+                                    topSuggestions.first().title.equals(title.trim(), ignoreCase = true)
+                                if (topSuggestions.isNotEmpty() && !exactSingleMatch) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            "Most used:",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Cyan
+                                        )
+                                        topSuggestions.forEach { s ->
+                                            AssistChip(
+                                                onClick = { title = s.title; draftTaskId = null },
+                                                label = {
+                                                    Text(
+                                                        "${s.title} · ${s.usageCount}x",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                },
+                                                colors = AssistChipDefaults.assistChipColors(
+                                                    containerColor = Graphite,
+                                                    labelColor = SoftWhite
+                                                ),
+                                                border = BorderStroke(1.dp, Cyan.copy(alpha = 0.35f))
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            OutlinedTextField(
+                                value = description,
+                                onValueChange = { description = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                minLines = 2,
+                                maxLines = 2,
+                                label = {
                                     Text(
-                                        "Most used suggestions",
-                                        style = MaterialTheme.typography.labelSmall,
+                                        if (descriptionSaveState.isNotEmpty())
+                                            "Session description · $descriptionSaveState"
+                                        else "Session description (optional)"
+                                    )
+                                }
+                            )
+                        }
+                    }
+
+                    // Compact Status + On-Demand Check Time card (fits comfortably without scroll)
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = Graphite,
+                        border = BorderStroke(
+                            1.dp,
+                            if (focusedTracker?.running == true) Cyan.copy(alpha = 0.55f) else SubtleBorder
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                if (shownTime != null) {
+                                    Text(
+                                        shownTime!!,
+                                        style = MaterialTheme.typography.headlineMedium,
+                                        fontWeight = FontWeight.SemiBold,
                                         color = Cyan
                                     )
-                                    Spacer(Modifier.height(4.dp))
-                                    suggestions.forEachIndexed { index, suggestion ->
-                                        if (index > 0) {
-                                            HorizontalDivider(color = Cyan.copy(alpha = .15f))
-                                        }
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable { title = suggestion.title }
-                                                .padding(vertical = 7.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                suggestion.title,
-                                                modifier = Modifier.weight(1f),
-                                                color = SoftWhite,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Spacer(Modifier.width(8.dp))
-                                            Text(
-                                                "${suggestion.usageCount}x",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = Muted
-                                            )
-                                        }
+                                    Text(
+                                        if (focusedTracker?.running == true) "Session elapsed" else "Paused session",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Muted
+                                    )
+                                } else {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Box(
+                                            Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    when {
+                                                        focusedTracker?.running == true -> Cyan
+                                                        focusedTracker != null -> Amber
+                                                        else -> Muted
+                                                    }
+                                                )
+                                        )
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            when {
+                                                focusedTracker?.running == true -> "Tracking quietly"
+                                                focusedTracker != null -> "Paused"
+                                                newMode -> "New simultaneous timer"
+                                                else -> "Ready whenever you are"
+                                            },
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = SoftWhite
+                                        )
                                     }
+                                    Spacer(Modifier.height(2.dp))
+                                    val subLine = when {
+                                        focusedTracker?.running == true -> {
+                                            val startMs = focusedSession?.startedAt ?: focusedTracker.startWallMs
+                                            "Started " + Instant.ofEpochMilli(startMs).atZone(zone)
+                                                .toLocalTime().format(HOME_TIME_FMT)
+                                        }
+                                        focusedTracker != null -> "Tap Resume to continue or Stop to save"
+                                        activeTrackers.isNotEmpty() -> "${activeTrackers.size} active in background · won't be stopped"
+                                        else -> "Time is saved quietly, not watched."
+                                    }
+                                    Text(subLine, style = MaterialTheme.typography.bodySmall, color = Muted)
                                 }
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            OutlinedButton(
+                                onClick = {
+                                    val tid = focusedTracker?.id ?: return@OutlinedButton
+                                    revealCount++
+                                    val sequence = revealCount
+                                    scope.launch {
+                                        shownTime = TimeMath.format(repo.checkTime(tid).sessionMs)
+                                        delay(
+                                            accessibility?.calculateRecommendedTimeoutMillis(
+                                                originalTimeoutMillis = 3000, containsText = true
+                                            ) ?: 3000L
+                                        )
+                                        if (revealCount == sequence) shownTime = null
+                                    }
+                                },
+                                enabled = focusedTracker != null,
+                                border = BorderStroke(1.dp, if (focusedTracker != null) Cyan else SubtleBorder),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Icon(Icons.Rounded.Visibility, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text("Check", style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }
-                    Spacer(Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = description,
-                        onValueChange = { description = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 2,
-                        maxLines = 3,
-                        label = { Text("Description (optional)") }
-                    )
-                    if (current && tracking?.running == true) {
-                        Spacer(Modifier.height(10.dp))
+
+                    if (statusMessage != null) {
                         Text(
-                            "Started " + DateFormat.getTimeInstance(DateFormat.SHORT)
-                                .format(Date(sessionStartMs ?: tracking!!.startWallMs)),
+                            statusMessage!!,
                             style = MaterialTheme.typography.bodySmall,
-                            color = Muted
+                            color = Cyan,
+                            modifier = Modifier.padding(horizontal = 4.dp)
                         )
                     }
-                    if (statusMessage != null) {
-                        Spacer(Modifier.height(8.dp))
-                        Text(statusMessage!!, style = MaterialTheme.typography.bodySmall, color = Cyan)
-                    }
-                    Spacer(Modifier.height(24.dp))
-                    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                        if (shownTime != null) {
-                            Text(
-                                shownTime!!,
-                                style = MaterialTheme.typography.displayLarge,
-                                fontWeight = FontWeight.Light,
-                                color = Cyan
-                            )
-                        } else {
-                            Icon(
-                                Icons.Rounded.HourglassEmpty,
-                                null,
-                                tint = Muted,
-                                modifier = Modifier.size(46.dp)
-                            )
-                            Spacer(Modifier.height(10.dp))
-                            Text("Your time is being saved, not watched.", color = Muted)
-                        }
-                        Spacer(Modifier.height(16.dp))
-                        OutlinedButton(
-                            onClick = {
-                                revealCount++
-                                val sequence = revealCount
-                                scope.launch {
-                                    shownTime = TimeMath.format(repo.checkTime().sessionMs)
-                                    delay(
-                                        accessibility?.calculateRecommendedTimeoutMillis(
-                                            originalTimeoutMillis = 3000, containsText = true
-                                        ) ?: 3000L
-                                    )
-                                    if (revealCount == sequence) shownTime = null
-                                }
-                            },
-                            enabled = tracking?.taskId != null && current,
-                            border = BorderStroke(1.dp, Cyan)
-                        ) {
-                            Icon(Icons.Rounded.Visibility, null)
-                            Spacer(Modifier.width(8.dp))
-                            Text("Check Time")
-                        }
-                    }
-                    Spacer(Modifier.height(16.dp))
                 }
+
+                // ONE single horizontal action row at the bottom (side by side, zero scrolling!)
                 Spacer(Modifier.height(8.dp))
-                Button(
-                    onClick = {
-                        if (busy) return@Button
-                        busy = true
-                        scope.launch {
-                            try {
-                                if (taskId != null && selected != null) {
-                                    repo.updateTaskDescription(taskId, description)
-                                    startOrToggleTask(taskId)
-                                } else {
-                                    val today = repo.currentDate(zone)
-                                    val sameDayMatch = findSameDayMatchForNewTask(
-                                        newTitle = title,
-                                        tasks = tasks.map { it.task },
-                                        intervals = effectiveIntervals,
-                                        today = today,
-                                        zone = zone,
-                                        activeTaskId = if (tracking?.running == true) tracking?.taskId else null,
-                                        activeSessionId = tracking?.sessionId,
-                                        minSessionDurationMs = repo.minSessionDurationMs
-                                    )
-                                    if (sameDayMatch != null) {
-                                        pendingMergeTask = sameDayMatch
-                                    } else {
-                                        val normalized = normalizeTaskName(title)
-                                        val existingPrior = tasks.map { it.task }
-                                            .firstOrNull { normalizeTaskName(it.title) == normalized }
-                                        val id = if (existingPrior != null) {
-                                            if (existingPrior.description.isBlank() && description.isNotBlank()) {
-                                                repo.updateTaskDescription(existingPrior.id, description)
-                                            }
-                                            existingPrior.id
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = {
+                            if (busy) return@Button
+                            busy = true
+                            scope.launch {
+                                try {
+                                    val tr = focusedTracker
+                                    if (tr != null) {
+                                        repo.setSessionNotes(tr.sessionId, description)
+                                        if (tr.running) {
+                                            repo.pause(tr.id)
                                         } else {
-                                            repo.create(title, description)
+                                            repo.resume(tr.id)
                                         }
-                                        startOrToggleTask(id)
+                                        syncSystem()
+                                        requestNotifPermissionIfNeeded()
+                                        shownTime = null
+                                    } else {
+                                        val draftId = draftTaskId
+                                        val newTrackerId = if (draftId != null) {
+                                            repo.start(
+                                                taskId = draftId,
+                                                sessionNotes = description,
+                                                forceNewSession = false
+                                            )
+                                        } else {
+                                            repo.startByTitle(title, description)
+                                        }
+                                        newMode = false
+                                        draftTaskId = null
+                                        focusedTrackerId = newTrackerId
+                                        syncSystem()
+                                        requestNotifPermissionIfNeeded()
+                                        shownTime = null
                                     }
+                                } finally {
+                                    busy = false
                                 }
-                            } finally {
-                                busy = false
                             }
-                        }
-                    },
-                    enabled = title.isNotBlank() && !busy,
-                    modifier = Modifier.fillMaxWidth().height(56.dp),
-                    shape = RoundedCornerShape(18.dp)
-                ) {
-                    Icon(
-                        if (current && tracking?.running == true) Icons.Rounded.Pause
-                        else Icons.Rounded.PlayArrow,
-                        null
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        if (current && tracking?.running == true) "Pause"
-                        else if (current) "Resume"
-                        else "Start"
-                    )
-                }
-                Spacer(Modifier.height(10.dp))
-                OutlinedButton(
-                    onClick = {
-                        scope.launch {
-                            val kept = repo.stop()
-                            syncSystem()
-                            selectedId = null
-                            newMode = false
-                            title = ""
-                            description = ""
-                            shownTime = null
-                            if (!kept) {
-                                statusMessage = "Session under 1 min was removed."
+                        },
+                        enabled = (focusedTracker != null || title.isNotBlank()) && !busy,
+                        modifier = Modifier
+                            .weight(1.35f)
+                            .height(50.dp),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Icon(
+                            if (focusedTracker?.running == true) Icons.Rounded.Pause
+                            else Icons.Rounded.PlayArrow,
+                            null,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            when {
+                                focusedTracker?.running == true -> "Pause"
+                                focusedTracker != null -> "Resume"
+                                else -> "Start"
+                            },
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val tr = focusedTracker ?: return@OutlinedButton
+                            if (busy) return@OutlinedButton
+                            busy = true
+                            scope.launch {
+                                try {
+                                    val kept = repo.stop(tr.id, finalNotes = description)
+                                    syncSystem()
+                                    focusedTrackerId = null
+                                    draftTaskId = null
+                                    newMode = false
+                                    shownTime = null
+                                    if (!kept) {
+                                        statusMessage = "Session under 1 min was removed."
+                                    }
+                                } finally {
+                                    busy = false
+                                }
                             }
-                        }
-                    },
-                    enabled = current,
-                    modifier = Modifier.fillMaxWidth().height(52.dp),
-                    shape = RoundedCornerShape(18.dp)
-                ) {
-                    Icon(Icons.Rounded.Stop, null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Stop session")
-                }
-                TextButton(
-                    onClick = {
-                        selectedId = null
-                        newMode = true
-                        title = ""
-                        description = ""
-                        shownTime = null
-                        statusMessage = null
-                    },
-                    modifier = Modifier.align(Alignment.CenterHorizontally)
-                ) {
-                    Icon(Icons.Rounded.Add, null, tint = Cyan, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("New task", color = Cyan)
+                        },
+                        enabled = focusedTracker != null && !busy,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(50.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (focusedTracker != null) Cyan.copy(alpha = 0.7f) else SubtleBorder
+                        )
+                    ) {
+                        Icon(Icons.Rounded.Stop, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Stop")
+                    }
                 }
             } else {
-                val inSelectionMode = selectedHomeItems.isNotEmpty()
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                // =============================================================
+                // HOME TAB (Strict Descending Order, Per-Session Descriptions,
+                // No Midnight Slicing, Tap Session to Edit / Move Workday)
+                // =============================================================
+                val inSelectionMode = selectedHomeGroupKeys.isNotEmpty()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     if (inSelectionMode) {
-                        IconButton(onClick = { selectedHomeItems = emptySet() }) {
+                        IconButton(onClick = { selectedHomeGroupKeys = emptySet() }) {
                             Icon(Icons.Rounded.Close, "Cancel selection")
                         }
                         Text(
-                            "${selectedHomeItems.size} selected",
+                            "${selectedHomeGroupKeys.size} selected",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.weight(1f)
@@ -538,171 +980,172 @@ fun TTApp(repo: TrackerRepository) {
                     } else {
                         Text(
                             "Your activities",
-                            style = MaterialTheme.typography.headlineMedium,
+                            style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.weight(1f)
                         )
+                        IconButton(onClick = {
+                            logTimeInitialTitle = ""
+                            showLogTimeDialog = true
+                        }) {
+                            Icon(Icons.Rounded.EditCalendar, "Log time", tint = Cyan)
+                        }
                         IconButton(onClick = { insights = true }) {
                             Icon(Icons.Rounded.BarChart, "Insights", tint = Cyan)
                         }
+                        IconButton(onClick = { showSettingsDialog = true }) {
+                            Icon(Icons.Rounded.Settings, "Settings", tint = Muted)
+                        }
                         IconButton(onClick = {
-                            selectedId = null
                             newMode = true
+                            draftTaskId = null
+                            focusedTrackerId = null
                             title = ""
                             description = ""
                             shownTime = null
                             tab = 0
-                        }) { Icon(Icons.Rounded.Add, "New task", tint = Cyan) }
+                        }) {
+                            Icon(Icons.Rounded.Add, "New task", tint = Cyan)
+                        }
                     }
                 }
-                Spacer(Modifier.height(16.dp))
+
+                Spacer(Modifier.height(10.dp))
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    leadingIcon = { Icon(Icons.Rounded.Search, null) },
-                    label = { Text("Search title and description") }
+                    leadingIcon = { Icon(Icons.Rounded.Search, null, tint = Muted) },
+                    label = { Text("Search tasks and session descriptions") }
                 )
-                Spacer(Modifier.height(16.dp))
 
-                val sessionsByTask = remember(effectiveIntervals, liveInterval, zone, repo.minSessionDurationMs) {
-                    val valid = filterValidSessionIntervals(
-                        intervals = effectiveIntervals,
-                        activeSessionId = liveInterval?.sessionId,
-                        minSessionDurationMs = repo.minSessionDurationMs
-                    )
-                    valid.groupBy { it.taskId }.mapValues { (_, rows) ->
-                        rows.groupBy { it.sessionId }.flatMap { (sessionId, sessionRows) ->
-                            val isRunningSession = liveInterval?.sessionId == sessionId
-                            dailyWork(sessionRows, zone)
-                                .filter { (_, work) ->
-                                    isRunningSession || work.duration >= repo.minSessionDurationMs
-                                }
-                                .map { (date, work) -> date to (sessionId to work) }
-                        }.groupBy({ it.first }, { it.second })
+                if (duplicateGroups.isNotEmpty() && !inSelectionMode) {
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = TealSurface,
+                        border = BorderStroke(1.dp, Cyan.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.CallMerge, null, tint = Cyan, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "${duplicateGroups.size} duplicate task ${if (duplicateGroups.size == 1) "name" else "names"} in DB",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = SoftWhite,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = { showUnifyDialog = true },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Text("Review & Unify", color = Cyan, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                     }
                 }
-                val mergeCandidatesByDay = remember(
-                    tasks, effectiveIntervals, zone, liveInterval?.sessionId, repo.minSessionDurationMs
-                ) {
-                    findSameDayMergeCandidates(
-                        tasks = tasks.map { it.task },
-                        intervals = effectiveIntervals,
-                        zone = zone,
-                        activeSessionId = liveInterval?.sessionId,
-                        minSessionDurationMs = repo.minSessionDurationMs
-                    )
-                }
-                val matching = tasks.filter { item ->
-                    val tagIds = assignments.filter { it.taskId == item.task.id }.map { it.labelId }.toSet()
-                    item.task.title.contains(query, ignoreCase = true) ||
-                        item.task.description.contains(query, ignoreCase = true) ||
-                        projects.any { it.id == item.task.projectId && it.name.contains(query, ignoreCase = true) } ||
-                        labels.any { it.id in tagIds && it.name.contains(query, ignoreCase = true) }
-                }
-                val dates = matching.flatMap { sessionsByTask[it.task.id].orEmpty().keys }.distinct().sortedDescending()
-                val dateFormat = DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG)
 
-                LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    dates.forEach { day ->
-                        val rows = matching.filter { item ->
-                            day in sessionsByTask[item.task.id].orEmpty()
-                        }
-                        if (rows.isNotEmpty()) {
-                            item(key = "header-$day") {
-                                Text(day.format(dateFormat), style = MaterialTheme.typography.titleMedium)
-                            }
-                            val dayMergeCandidates = mergeCandidatesByDay[day].orEmpty()
-                                .filter { "${it.day}-${it.normalizedName}" !in dismissedMergeKeys }
-                            items(dayMergeCandidates, key = { "merge-${it.day}-${it.normalizedName}" }) { candidate ->
-                                val dismissKey = "${candidate.day}-${candidate.normalizedName}"
-                                Surface(
-                                    shape = RoundedCornerShape(14.dp),
-                                    color = Raised,
-                                    border = BorderStroke(1.dp, Cyan.copy(alpha = .55f)),
-                                    modifier = Modifier.fillMaxWidth()
+                Spacer(Modifier.height(10.dp))
+
+                val dateFormat = remember { DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG) }
+
+                if (homeDayGroups.isEmpty()) {
+                    Box(
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            if (query.isNotBlank()) "No matching activities."
+                            else "No activities tracked yet. Start a timer or tap Log.",
+                            color = Muted
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        contentPadding = PaddingValues(bottom = 12.dp)
+                    ) {
+                        homeDayGroups.forEach { dayGroup ->
+                            item(key = "header-${dayGroup.day}") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 4.dp, bottom = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Column(Modifier.padding(12.dp)) {
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            Icon(
-                                                Icons.AutoMirrored.Rounded.CallMerge,
-                                                "Merge suggestion",
-                                                tint = Cyan,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                            Spacer(Modifier.width(8.dp))
-                                            Text(
-                                                "Matching tasks on this day: " +
-                                                    candidate.allTasks.joinToString(" & ") { "\"${it.title}\"" },
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = SoftWhite,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                        }
-                                        Spacer(Modifier.height(6.dp))
-                                        Row(
-                                            Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.End
-                                        ) {
-                                            TextButton(onClick = {
-                                                dismissedMergeKeys = dismissedMergeKeys + dismissKey
-                                            }) { Text("Dismiss", color = Muted) }
-                                            Spacer(Modifier.width(6.dp))
-                                            Button(onClick = {
-                                                scope.launch {
-                                                    val duplicateIds = candidate.duplicateTasks.map { it.id }
-                                                    repo.mergeTasks(candidate.primaryTask.id, duplicateIds)
-                                                    if (selectedId in duplicateIds) {
-                                                        selectedId = candidate.primaryTask.id
-                                                    }
-                                                    selectedHomeItems = selectedHomeItems.filterNot {
-                                                        it.second in duplicateIds
-                                                    }.toSet()
-                                                    syncSystem()
-                                                }
-                                            }) { Text("Merge") }
-                                        }
-                                    }
+                                    Text(
+                                        dayGroup.day.format(dateFormat),
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = SoftWhite,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        formatHours(dayGroup.totalDurationMs),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = Cyan
+                                    )
                                 }
                             }
-                            items(rows, key = { "$day-${it.task.id}" }) { item ->
-                                val sessions = sessionsByTask[item.task.id]?.get(day).orEmpty()
-                                val selectionKey: Pair<LocalDate?, Long> = day to item.task.id
-                                val isSelected = selectionKey in selectedHomeItems
+
+                            items(
+                                items = dayGroup.taskGroups,
+                                key = { "${it.day}-${it.normalizedName}" }
+                            ) { group ->
+                                val groupKey = "${group.day}-${group.normalizedName}"
+                                val isSelected = groupKey in selectedHomeGroupKeys
                                 Surface(
-                                    shape = RoundedCornerShape(18.dp),
-                                    color = if (isSelected) Cyan.copy(alpha = 0.16f) else Graphite,
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = if (isSelected) TealSurface else Graphite,
                                     border = BorderStroke(
                                         width = if (isSelected) 2.dp else 1.dp,
-                                        color = if (isSelected) Cyan else Cyan.copy(alpha = .75f)
+                                        color = when {
+                                            isSelected -> Cyan
+                                            group.hasRunningSession -> Cyan.copy(alpha = 0.85f)
+                                            else -> SubtleBorder
+                                        }
                                     ),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .combinedClickable(
                                             onClick = {
                                                 if (inSelectionMode) {
-                                                    selectedHomeItems = if (isSelected) {
-                                                        selectedHomeItems - selectionKey
+                                                    selectedHomeGroupKeys = if (isSelected) {
+                                                        selectedHomeGroupKeys - groupKey
                                                     } else {
-                                                        selectedHomeItems + selectionKey
+                                                        selectedHomeGroupKeys + groupKey
                                                     }
                                                 } else {
-                                                    selectedId = item.task.id
-                                                    newMode = false
+                                                    // Open in Stopwatch: if already active, focus it; else load as ready task
+                                                    val active = activeTrackers.firstOrNull { it.taskId in group.allTaskIds }
+                                                    if (active != null) {
+                                                        focusedTrackerId = active.id
+                                                        draftTaskId = null
+                                                        newMode = false
+                                                    } else {
+                                                        focusedTrackerId = null
+                                                        draftTaskId = group.primaryTaskId
+                                                        newMode = false
+                                                    }
                                                     tab = 0
                                                 }
                                             },
                                             onLongClick = {
-                                                selectedHomeItems = if (isSelected) {
-                                                    selectedHomeItems - selectionKey
+                                                selectedHomeGroupKeys = if (isSelected) {
+                                                    selectedHomeGroupKeys - groupKey
                                                 } else {
-                                                    selectedHomeItems + selectionKey
+                                                    selectedHomeGroupKeys + groupKey
                                                 }
                                             }
                                         )
                                 ) {
-                                    Column(Modifier.padding(16.dp)) {
+                                    Column(Modifier.padding(14.dp)) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             if (inSelectionMode) {
                                                 Icon(
@@ -713,52 +1156,129 @@ fun TTApp(repo: TrackerRepository) {
                                                     modifier = Modifier.padding(end = 10.dp)
                                                 )
                                             }
+                                            if (group.hasRunningSession) {
+                                                Box(
+                                                    Modifier
+                                                        .size(8.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Cyan)
+                                                )
+                                                Spacer(Modifier.width(8.dp))
+                                            }
                                             Text(
-                                                item.task.title,
+                                                group.displayTitle,
                                                 modifier = Modifier.weight(1f),
-                                                fontWeight = FontWeight.SemiBold
+                                                style = MaterialTheme.typography.titleMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                             if (!inSelectionMode) {
-                                                IconButton(onClick = { historyId = item.task.id }) {
-                                                    Icon(Icons.Rounded.History, "Session history", tint = Muted)
+                                                IconButton(
+                                                    onClick = { historyId = group.primaryTaskId },
+                                                    modifier = Modifier.size(32.dp)
+                                                ) {
+                                                    Icon(
+                                                        Icons.Rounded.History,
+                                                        "Session history",
+                                                        tint = Muted,
+                                                        modifier = Modifier.size(20.dp)
+                                                    )
                                                 }
                                             }
                                         }
-                                        if (item.task.description.isNotBlank()) {
-                                            Text(item.task.description, color = Muted)
-                                        }
-                                        val format = DateFormat.getTimeInstance(DateFormat.SHORT)
-                                        val sortedSessions = sessions.sortedBy { it.second.firstStart }
-                                        sortedSessions.forEach { (sessionId, work) ->
-                                            HorizontalDivider(color = Cyan.copy(alpha = .2f))
-                                            val running = liveInterval?.sessionId == sessionId && day == repo.currentDate(zone)
-                                            val end = if (running) "running" else format.format(Date(work.lastEnd))
-                                            Row(
-                                                Modifier.fillMaxWidth().padding(vertical = 8.dp),
-                                                verticalAlignment = Alignment.CenterVertically
+
+                                        group.sessions.forEach { entry ->
+                                            HorizontalDivider(
+                                                modifier = Modifier.padding(vertical = 6.dp),
+                                                color = SubtleBorder
+                                            )
+                                            val timeText = if (entry.session.hasTimeRange) {
+                                                val sStr = Instant.ofEpochMilli(entry.firstStartMs)
+                                                    .atZone(zone).toLocalTime().format(HOME_TIME_FMT)
+                                                val eStr = when {
+                                                    entry.isRunning -> "running"
+                                                    entry.isPausedActive -> "paused"
+                                                    else -> Instant.ofEpochMilli(entry.lastEndMs)
+                                                        .atZone(zone).toLocalTime().format(HOME_TIME_FMT)
+                                                }
+                                                "$sStr to $eStr"
+                                            } else {
+                                                "Manual"
+                                            }
+                                            val badges = buildList {
+                                                if (entry.session.isManual && entry.session.hasTimeRange) add("Manual")
+                                                if (entry.session.workDayOverride != null && entry.session.hasTimeRange) add("Moved")
+                                            }.joinToString(" · ")
+                                            val sessionDesc = entry.session.notes
+
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clickable(enabled = !inSelectionMode) {
+                                                        editingSession = entry
+                                                    }
+                                                    .padding(vertical = 2.dp)
                                             ) {
-                                                Text(
-                                                    format.format(Date(work.firstStart)) + " to " + end,
-                                                    modifier = Modifier.weight(1f),
-                                                    color = Muted
-                                                )
-                                                Text(TimeMath.format(work.duration), color = Cyan)
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text(
+                                                        if (badges.isNotEmpty()) "$timeText · $badges" else timeText,
+                                                        modifier = Modifier.weight(1f),
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        color = if (entry.isRunning) Cyan else Muted
+                                                    )
+                                                    Text(
+                                                        TimeMath.format(entry.durationMs),
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = Cyan
+                                                    )
+                                                    if (!inSelectionMode) {
+                                                        Spacer(Modifier.width(6.dp))
+                                                        Icon(
+                                                            Icons.Rounded.Edit,
+                                                            "Edit session",
+                                                            tint = Muted.copy(alpha = 0.7f),
+                                                            modifier = Modifier.size(15.dp)
+                                                        )
+                                                    }
+                                                }
+                                                if (sessionDesc.isNotBlank()) {
+                                                    Spacer(Modifier.height(2.dp))
+                                                    Text(
+                                                        sessionDesc,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = SoftWhite.copy(alpha = 0.85f),
+                                                        maxLines = 3,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
                                             }
                                         }
-                                        if (sortedSessions.size > 1) {
-                                            HorizontalDivider(color = Cyan.copy(alpha = .45f))
+
+                                        if (group.sessions.size > 1) {
+                                            HorizontalDivider(
+                                                modifier = Modifier.padding(top = 6.dp, bottom = 6.dp),
+                                                color = Cyan.copy(alpha = 0.4f)
+                                            )
                                             Row(
-                                                Modifier.fillMaxWidth().padding(top = 8.dp),
+                                                Modifier.fillMaxWidth(),
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
                                                 Text(
-                                                    "Total (${sortedSessions.size} times)",
+                                                    "Total (${group.sessions.size} sessions)",
                                                     modifier = Modifier.weight(1f),
+                                                    style = MaterialTheme.typography.bodyMedium,
                                                     fontWeight = FontWeight.SemiBold,
                                                     color = SoftWhite
                                                 )
                                                 Text(
-                                                    TimeMath.format(sortedSessions.sumOf { it.second.duration }),
+                                                    TimeMath.format(group.totalDurationMs),
+                                                    style = MaterialTheme.typography.bodyMedium,
                                                     fontWeight = FontWeight.Bold,
                                                     color = Cyan
                                                 )

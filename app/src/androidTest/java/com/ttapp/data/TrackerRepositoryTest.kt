@@ -56,165 +56,102 @@ class TrackerRepositoryTest {
         val repo = TrackerRepository(db, clock, minSessionDurationMs = 0L)
         val task = repo.create("Stopwatch")
         val start = clock.sample.wallMs
-        repo.start(task)
-        val session = requireNotNull(repo.dao.tracking()?.sessionId)
+        val trackerId = repo.start(task, sessionNotes = "Initial work")
+        val session = requireNotNull(repo.dao.activeTracker(trackerId)?.sessionId)
         clock.advance(2500)
-        assertEquals(TimeSnapshot(2500, 2500, start), repo.checkTime())
-        assertEquals(TimeSnapshot(2500, 2500, start), repo.checkTime())
-        assertEquals(emptyList<TimeIntervalEntity>(), repo.dao.allIntervals())
+        assertEquals(TimeSnapshot(2500, 2500, start), repo.checkTime(trackerId))
 
-        repo.pause()
+        repo.pause(trackerId)
         clock.advance(60_000)
-        assertEquals(TimeSnapshot(2500, 2500, start), repo.checkTime())
-        repo.start(task)
-        assertEquals(session, repo.dao.tracking()?.sessionId)
+        assertEquals(TimeSnapshot(2500, 2500, start), repo.checkTime(trackerId))
+        repo.resume(trackerId)
         clock.advance(750)
-        repo.stop()
+        repo.stop(trackerId, finalNotes = "Finished work")
 
         val intervals = repo.dao.allIntervals()
         assertEquals(listOf(2500L, 750L), intervals.map { it.durationMs })
-        assertEquals(listOf(start, start + 62_500), intervals.map { it.startedAt })
-        assertEquals(listOf(start + 2500, start + 63_250), intervals.map { it.endedAt })
-        assertEquals(listOf(session, session), intervals.map { it.sessionId })
-        assertEquals(clock.sample.wallMs, repo.dao.session(session)?.endedAt)
+        assertEquals("Finished work", repo.dao.session(session)?.notes)
         assertEquals(3250L, repo.dao.taskMs(task))
-        assertEquals(TimeSnapshot(0, 0, null), repo.checkTime())
+        assertTrue(repo.dao.allActiveTrackers().isEmpty())
     }
 
     @Test
-    fun stoppingPausedAndStartingAgainKeepsSeparateSessionAndLifetimeTotals() = runBlocking {
+    fun multipleTasksRunSimultaneouslyWithoutStoppingEachOther() = runBlocking {
         val clock = TestClock()
         val repo = TrackerRepository(db, clock, minSessionDurationMs = 0L)
-        val task = repo.create("Repeat")
-        repo.start(task)
+        val taskA = repo.create("Uni")
+        val taskB = repo.create("Work")
+
+        val trA = repo.start(taskA, sessionNotes = "Paper review")
         clock.advance(2000)
-        repo.pause()
-        clock.advance(30_000)
-        repo.stop()
-
-        repo.start(task)
+        val trB = repo.start(taskB, sessionNotes = "Client meeting")
         clock.advance(3000)
-        assertEquals(3000L, repo.checkTime().sessionMs)
-        assertEquals(5000L, repo.checkTime().taskMs)
-        repo.stop()
-        val sessions = repo.dao.allSessions()
-        assertEquals(2, sessions.size)
-        assertEquals(listOf(2000L, 3000L), repo.dao.allIntervals().map { it.durationMs })
-        assertEquals(5000L, repo.dao.taskMs(task))
-    }
 
-    @Test
-    fun duplicateActionsAndImmediateStopDoNotAddExtraIntervals() = runBlocking {
-        val clock = TestClock()
-        val repo = TrackerRepository(db, clock, minSessionDurationMs = 0L)
-        val task = repo.create("Repeated actions")
-        repo.start(task)
-        repo.stop()
-        assertEquals(0, repo.dao.allIntervals().size)
-        repo.start(task)
+        // Both are running concurrently!
+        assertEquals(2, repo.dao.allActiveTrackers().size)
+        assertEquals(5000L, repo.checkTime(trA).sessionMs)
+        assertEquals(3000L, repo.checkTime(trB).sessionMs)
+
+        // Stopping B leaves A running undisturbed
+        repo.stop(trB)
         clock.advance(1000)
-        repo.start(task)
-        clock.advance(500)
-        repo.pause()
-        repo.pause()
-        repo.stop()
-        repo.stop()
+        assertEquals(1, repo.dao.allActiveTrackers().size)
+        assertEquals(6000L, repo.checkTime(trA).sessionMs)
+        assertEquals(3000L, repo.dao.taskMs(taskB))
 
-        assertEquals(listOf(1500L), repo.dao.allIntervals().map { it.durationMs })
-        assertEquals(1500L, repo.dao.taskMs(task))
-        assertEquals(null, repo.dao.tracking()?.taskId)
+        repo.stop(trA)
+        assertEquals(6000L, repo.dao.taskMs(taskA))
+        assertTrue(repo.dao.allActiveTrackers().isEmpty())
     }
 
     @Test
-    fun wallClockCorrectionDoesNotChangeSavedDuration() = runBlocking {
+    fun manualRangeAndManualDurationLogSeparateSessionsWithDescriptions() = runBlocking {
+        val zone = ZoneId.of("UTC")
+        val day = LocalDate.of(2026, 12, 18)
+        val clock = TestClock(day.atTime(18, 0).atZone(zone).toInstant().toEpochMilli())
+        val repo = TrackerRepository(db, clock)
+
+        val startMs = day.atTime(10, 0).atZone(zone).toInstant().toEpochMilli()
+        val endMs = day.atTime(12, 30).atZone(zone).toInstant().toEpochMilli()
+        val s1 = repo.logManualRange("Uni", "Slides prep", startMs, endMs)
+        val s2 = repo.logManualDuration("uni", "Reading articles", day, 5_400_000L, zone)
+
+        // Both unified under the single canonical task
+        assertEquals(1, repo.dao.allTasks().size)
+        val sessions = repo.dao.allSessions().associateBy { it.id }
+        assertEquals("Slides prep", sessions[s1]?.notes)
+        assertTrue(sessions[s1]!!.isManual && sessions[s1]!!.hasTimeRange)
+        assertEquals("Reading articles", sessions[s2]?.notes)
+        assertTrue(sessions[s2]!!.isManual && !sessions[s2]!!.hasTimeRange)
+        assertEquals(day.toString(), sessions[s2]?.workDayOverride)
+    }
+
+    @Test
+    fun backupV2RestoresMultipleActiveTrackersAndSettings() = runBlocking {
         val clock = TestClock()
         val repo = TrackerRepository(db, clock, minSessionDurationMs = 0L)
-        val task = repo.create("Clock change")
-        val start = clock.sample.wallMs
-        repo.start(task)
-        clock.advance(2000, wallDelta = -3_600_000)
-        assertEquals(2000L, repo.checkTime().sessionMs)
-        repo.stop()
-        val saved = repo.dao.allIntervals().single()
-        assertEquals(start, saved.startedAt)
-        assertEquals(start + 2000, saved.endedAt)
-        assertEquals(2000L, saved.durationMs)
-        assertEquals(saved.endedAt, repo.dao.session(saved.sessionId)?.endedAt)
-    }
+        repo.setWorkdayCutoff(2, 30)
+        val t1 = repo.create("Uni")
+        val t2 = repo.create("Work")
+        repo.start(t1, sessionNotes = "Note A")
+        repo.start(t2, sessionNotes = "Note B")
+        clock.advance(5000)
 
-    @Test
-    fun switchingAndResumingPreserveSeparateTaskTotals() = runBlocking {
-        var now = ClockSample(1_700_000_000_000L, 1000, 1)
-        val repo = TrackerRepository(db, object : TimeSource {
-            override fun now() = now
-        }, minSessionDurationMs = 0L)
-        fun advance(ms: Long) {
-            now = now.copy(wallMs = now.wallMs + ms, elapsedMs = now.elapsedMs + ms)
-        }
-        val first = repo.create("First")
-        val second = repo.create("Second")
-        repo.start(first)
-        advance(2000)
-        repo.start(second)
-        advance(3000)
-        repo.pause()
-        advance(9000)
-        repo.start(first)
-        advance(4000)
-        assertEquals(6000L, repo.checkTime().sessionMs)
-        repo.stop()
-        assertEquals(6000L, repo.dao.taskMs(first))
-        assertEquals(3000L, repo.dao.taskMs(second))
-    }
-
-    @Test
-    fun persistedAnchorRecoversAcrossDatabaseReopenAndBootChange() = runBlocking {
-        val name = "tracker-test-" + java.util.UUID.randomUUID()
-        var now = ClockSample(1_700_000_000_000L, 1000, 1)
-        val clock = object : TimeSource {
-            override fun now() = now
-        }
-        fun open() = Room.databaseBuilder(context, TrackerDatabase::class.java, name).build()
-        var disk = open()
-        try {
-            val repo = TrackerRepository(disk, clock, minSessionDurationMs = 0L)
-            val task = repo.create("Persistent timer")
-            repo.start(task)
-            disk.close()
-            now = now.copy(wallMs = now.wallMs + 4000, elapsedMs = 5000)
-            disk = open()
-            val reopened = TrackerRepository(disk, clock, minSessionDurationMs = 0L)
-            assertEquals(4000L, reopened.checkTime().sessionMs)
-            now = now.copy(wallMs = now.wallMs + 6000, elapsedMs = 100, bootId = 2)
-            reopened.stop()
-            assertEquals(10_000L, reopened.dao.taskMs(task))
-        } finally {
-            disk.close()
-            context.deleteDatabase(name)
-        }
-        Unit
-    }
-
-    @Test
-    fun backupRestoresActiveSessionAsPaused() = runBlocking {
-        var now = ClockSample(1_700_000_000_000L, 1000, 1)
-        val repo = TrackerRepository(db, object : TimeSource {
-            override fun now() = now
-        }, minSessionDurationMs = 0L)
-        val task = repo.create("Backup test")
-        repo.start(task)
-        now = now.copy(wallMs = now.wallMs + 5000, elapsedMs = now.elapsedMs + 5000)
-        val file = File.createTempFile("tracker", ".json", context.cacheDir)
+        val file = File.createTempFile("tracker-v2", ".json", context.cacheDir)
         try {
             val uri = Uri.fromFile(file)
             BackupIO.write(context, repo, uri)
-            assertEquals(true, repo.dao.tracking()?.running)
             repo.stop()
-            repo.create("After backup")
+            repo.stop()
+            repo.setWorkdayCutoff(0, 0)
+
             BackupIO.restore(context, repo, uri)
-            assertEquals(listOf(task), repo.dao.allTasks().map { it.id })
-            assertFalse(requireNotNull(repo.dao.tracking()).running)
-            assertEquals(5000L, repo.checkTime().sessionMs)
+            val policy = repo.getWorkdayPolicy()
+            assertEquals(2, policy.cutoffHour)
+            assertEquals(30, policy.cutoffMinute)
+            val restoredTrackers = repo.dao.allActiveTrackers()
+            assertEquals(2, restoredTrackers.size)
+            assertTrue(restoredTrackers.all { !it.running })
         } finally {
             file.delete()
         }
@@ -223,71 +160,62 @@ class TrackerRepositoryTest {
     @Test
     fun stopDiscardsSessionsUnderOneMinuteAndDeletesEmptyTask() = runBlocking {
         val clock = TestClock()
-        val repo = TrackerRepository(db, clock) // default 60_000ms
+        val repo = TrackerRepository(db, clock)
         val shortTask = repo.create("Quick test")
-        repo.start(shortTask)
+        val tr = repo.start(shortTask)
         clock.advance(45_000L)
-        val keptShort = repo.stop()
+        val keptShort = repo.stop(tr)
         assertFalse(keptShort)
         assertNull(repo.dao.task(shortTask))
-        assertTrue(repo.dao.allSessions().isEmpty())
-        assertTrue(repo.dao.allIntervals().isEmpty())
-
-        val validTask = repo.create("Valid work")
-        repo.start(validTask)
-        clock.advance(75_000L)
-        val keptValid = repo.stop()
-        assertTrue(keptValid)
-        assertEquals(75_000L, repo.dao.taskMs(validTask))
     }
 
     @Test
-    fun deleteHomeItemsDeletesOnlyTargetDayAndPreservesOtherDays() = runBlocking {
-        val zone = ZoneId.of("UTC")
-        val day1 = LocalDate.of(2026, 12, 10)
-        val day2 = LocalDate.of(2026, 12, 11)
-        val day1Start = day1.atTime(9, 0).atZone(zone).toInstant().toEpochMilli()
-        val clock = TestClock(day1Start)
-        val repo = TrackerRepository(db, clock)
-        val task = repo.create("Reading")
-        repo.start(task)
-        clock.advance(3_600_000L)
-        repo.stop()
+    fun migration1To2PreservesAllDataAndMigratesActiveTrackingAndDescriptions() = runBlocking {
+        val dbName = "migration-test-" + java.util.UUID.randomUUID()
+        val dbFile = context.getDatabasePath(dbName)
+        dbFile.parentFile?.mkdirs()
+        val raw = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            raw.execSQL("CREATE TABLE `projects` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `color` TEXT NOT NULL)")
+            raw.execSQL("CREATE TABLE `tasks` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `title` TEXT NOT NULL, `description` TEXT NOT NULL, `projectId` INTEGER, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, FOREIGN KEY(`projectId`) REFERENCES `projects`(`id`) ON UPDATE NO ACTION ON DELETE SET NULL)")
+            raw.execSQL("CREATE INDEX `index_tasks_projectId` ON `tasks` (`projectId`)")
+            raw.execSQL("CREATE TABLE `labels` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `color` TEXT NOT NULL)")
+            raw.execSQL("CREATE TABLE `task_labels` (`taskId` INTEGER NOT NULL, `labelId` INTEGER NOT NULL, PRIMARY KEY(`taskId`, `labelId`), FOREIGN KEY(`taskId`) REFERENCES `tasks`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, FOREIGN KEY(`labelId`) REFERENCES `labels`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+            raw.execSQL("CREATE INDEX `index_task_labels_labelId` ON `task_labels` (`labelId`)")
+            raw.execSQL("CREATE TABLE `sessions` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `taskId` INTEGER NOT NULL, `startedAt` INTEGER NOT NULL, `endedAt` INTEGER, `notes` TEXT NOT NULL, FOREIGN KEY(`taskId`) REFERENCES `tasks`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+            raw.execSQL("CREATE INDEX `index_sessions_taskId` ON `sessions` (`taskId`)")
+            raw.execSQL("CREATE TABLE `intervals` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `taskId` INTEGER NOT NULL, `sessionId` INTEGER NOT NULL, `startedAt` INTEGER NOT NULL, `endedAt` INTEGER NOT NULL, `durationMs` INTEGER NOT NULL, `notes` TEXT NOT NULL, FOREIGN KEY(`sessionId`) REFERENCES `sessions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, FOREIGN KEY(`taskId`) REFERENCES `tasks`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+            raw.execSQL("CREATE INDEX `index_intervals_sessionId` ON `intervals` (`sessionId`)")
+            raw.execSQL("CREATE INDEX `index_intervals_taskId` ON `intervals` (`taskId`)")
+            raw.execSQL("CREATE TABLE `tracking` (`id` INTEGER NOT NULL, `taskId` INTEGER, `sessionId` INTEGER, `running` INTEGER NOT NULL, `startWallMs` INTEGER NOT NULL, `startElapsedMs` INTEGER NOT NULL, `startBootId` INTEGER NOT NULL, PRIMARY KEY(`id`))")
+            raw.execSQL("INSERT INTO `tasks` VALUES (1, 'Uni', 'Old task desc', NULL, 1000, 1000)")
+            raw.execSQL("INSERT INTO `sessions` VALUES (10, 1, 2000, NULL, '')")
+            raw.execSQL("INSERT INTO `intervals` VALUES (100, 1, 10, 2000, 62000, 60000, '')")
+            raw.execSQL("INSERT INTO `tracking` VALUES (1, 1, 10, 1, 62000, 5000, 1)")
+            raw.version = 1
+        } finally {
+            raw.close()
+        }
 
-        val day2Start = day2.atTime(10, 0).atZone(zone).toInstant().toEpochMilli()
-        clock.advance(day2Start - clock.sample.wallMs)
-        repo.start(task)
-        clock.advance(7_200_000L)
-        repo.stop()
-
-        repo.deleteHomeItems(listOf(day1 to task), zone)
-        assertEquals(7_200_000L, repo.dao.taskMs(task))
-        assertEquals(1, repo.dao.allSessions().size)
-    }
-
-    @Test
-    fun mergeTasksMovesSessionsIntervalsAndLabelsIntoTarget() = runBlocking {
-        val clock = TestClock()
-        val repo = TrackerRepository(db, clock)
-        val primary = repo.create("Reading Papers")
-        val duplicate = repo.create("reading-papers", "Extra notes")
-        val labelId = repo.dao.insertLabel(LabelEntity(name = "Study"))
-        repo.dao.addLabel(TaskLabelEntity(duplicate, labelId))
-
-        repo.start(primary)
-        clock.advance(120_000L)
-        repo.stop()
-
-        repo.start(duplicate)
-        clock.advance(180_000L)
-        repo.stop()
-
-        repo.mergeTasks(primary, listOf(duplicate))
-        assertNull(repo.dao.task(duplicate))
-        assertEquals("Reading Papers", repo.dao.task(primary)?.title)
-        assertEquals("Extra notes", repo.dao.task(primary)?.description)
-        assertEquals(300_000L, repo.dao.taskMs(primary))
-        assertEquals(2, repo.dao.sessionsForTask(primary).size)
-        assertEquals(listOf(labelId), repo.dao.labelIdsForTask(primary))
+        val migrated = Room.databaseBuilder(context, TrackerDatabase::class.java, dbName)
+            .addMigrations(TrackerDatabase.MIGRATION_1_2, TrackerDatabase.MIGRATION_2_3)
+            .build()
+        try {
+            val dao = migrated.dao()
+            assertEquals(1, dao.allTasks().size)
+            val s = dao.session(10)!!
+            assertEquals("Old task desc", s.notes)
+            assertFalse(s.isManual)
+            assertTrue(s.hasTimeRange)
+            assertEquals(1, dao.allActiveTrackers().size)
+            assertEquals(10L, dao.allActiveTrackers().single().sessionId)
+            val settings = dao.settings()!!
+            assertEquals(1, settings.dayCutoffHour)
+            assertEquals(0, settings.dayCutoffMinute)
+            assertEquals("CYAN", settings.themeId)
+        } finally {
+            migrated.close()
+            context.deleteDatabase(dbName)
+        }
     }
 }

@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -30,7 +31,6 @@ import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.ZoneId
 
-/** Split time at midnight in local time, rather than assigning all time to start date. */
 typealias DailyWork = com.ttapp.domain.DailyWork
 
 fun perDay(intervals: List<TimeIntervalEntity>, zone: ZoneId): Map<LocalDate, Long> =
@@ -39,26 +39,40 @@ fun perDay(intervals: List<TimeIntervalEntity>, zone: ZoneId): Map<LocalDate, Lo
 fun dailyWork(intervals: List<TimeIntervalEntity>, zone: ZoneId): Map<LocalDate, DailyWork> =
     splitDailyWork(intervals, zone)
 
-fun csvValue(value: String): String {
-    val safe = if (value.startsWith('=') || value.startsWith('+') ||
-        value.startsWith('-') || value.startsWith('@')) "'" + value else value
-    return "\"" + safe.replace("\"", "\"\"") + "\""
-}
+fun csvValue(value: String): String = csvSafeCell(value)
 
-suspend fun exportCsv(context: Context, repo: TrackerRepository, uri: Uri) {
-    val tasks = repo.dao.allTasks().associateBy { it.id }
-    val sessions = repo.dao.allSessions().associateBy { it.id }
-    val rows = repo.dao.allIntervals()
-    context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { writer ->
-        writer.write("task_id,task_title,task_description,session_id,start_ms,end_ms,duration_ms,notes\n")
-        for (row in rows) {
-            val task = tasks[row.taskId]
-            val note = row.notes.ifBlank { sessions[row.sessionId]?.notes ?: "" }
-            writer.write(listOf(row.taskId.toString(), csvValue(task?.title ?: ""),
-                csvValue(task?.description ?: ""), row.sessionId.toString(),
-                row.startedAt.toString(), row.endedAt.toString(),
-                row.durationMs.toString(), csvValue(note)).joinToString(",") + "\n")
-        }
+suspend fun exportGroupedCsv(
+    context: Context,
+    repo: TrackerRepository,
+    uri: Uri,
+    options: CsvExportOptions,
+    zone: ZoneId = ZoneId.systemDefault()
+) {
+    val tasks = repo.dao.allTasks()
+    val sessions = repo.dao.allSessions()
+    val intervals = repo.dao.allIntervals()
+    val activeTrackers = repo.dao.allActiveTrackers()
+    val policy = repo.getWorkdayPolicy()
+    val liveDurations = activeTrackers.filter { it.running }.associate { it.sessionId to repo.elapsed(it) }
+    val resolved = resolveValidSessions(
+        tasks = tasks,
+        sessions = sessions,
+        intervals = intervals,
+        activeTrackers = activeTrackers,
+        liveDurationsBySession = liveDurations,
+        zone = zone,
+        policy = policy,
+        minSessionDurationMs = repo.minSessionDurationMs
+    )
+    val csvContent = buildGroupedCsv(
+        resolvedSessions = resolved,
+        allTasks = tasks,
+        allSessions = sessions,
+        options = options,
+        zone = zone
+    )
+    context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { writer ->
+        writer.write(csvContent)
     } ?: error("Could not open CSV destination")
 }
 
@@ -72,42 +86,62 @@ private enum class InsightPeriod(val label: String) {
 fun InsightsScreen(repo: TrackerRepository, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val p = TTColors.palette
     var pendingRestore by remember { mutableStateOf<Uri?>(null) }
+    var showCsvDialog by remember { mutableStateOf(false) }
+    var pendingCsvOptions by remember { mutableStateOf<CsvExportOptions?>(null) }
     var feedback by remember { mutableStateOf("") }
     var selectedPeriod by remember { mutableStateOf(InsightPeriod.Daily) }
-    val intervals by repo.dao.intervalsFlow().collectAsState(initial = emptyList())
-    val tracking by repo.tracking.collectAsState(initial = null)
+
+    val intervals by repo.intervals.collectAsState(initial = emptyList())
+    val sessions by repo.sessions.collectAsState(initial = emptyList())
+    val activeTrackers by repo.activeTrackers.collectAsState(initial = emptyList())
     val tasks by repo.dao.tasks().collectAsState(initial = emptyList())
     val projects by repo.dao.projects().collectAsState(initial = emptyList())
+    val policy by repo.workdayPolicy.collectAsState(initial = WorkdayPolicy())
     val zone = remember { ZoneId.systemDefault() }
-    val today = remember(repo, tracking, intervals, zone) { repo.currentDate(zone) }
-
-    // Take one snapshot on screen entry, without a repeating timer.
-    val liveInterval = remember(tracking) {
-        val state = tracking
-        if (state?.running == true && state.taskId != null && state.sessionId != null) {
-            val duration = repo.elapsed(state)
-            TimeIntervalEntity(
-                taskId = state.taskId,
-                sessionId = state.sessionId,
-                startedAt = state.startWallMs,
-                endedAt = state.startWallMs + duration,
-                durationMs = duration
-            )
-        } else null
+    val today = remember(repo, activeTrackers, intervals, zone, policy) {
+        repo.currentWorkday(zone, policy)
     }
-    val effectiveIntervals = if (liveInterval != null) intervals + liveInterval else intervals
-    val report = remember(tasks, effectiveIntervals, zone, today, tracking?.sessionId, repo.minSessionDurationMs) {
-        buildInsightsReport(
+
+    val liveDurations = remember(activeTrackers) {
+        activeTrackers.filter { it.running }.associate { it.sessionId to repo.elapsed(it) }
+    }
+
+    val resolvedSessions = remember(
+        tasks, sessions, intervals, activeTrackers, liveDurations, zone, policy, repo.minSessionDurationMs
+    ) {
+        resolveValidSessions(
             tasks = tasks,
-            intervals = effectiveIntervals,
+            sessions = sessions,
+            intervals = intervals,
+            activeTrackers = activeTrackers,
+            liveDurationsBySession = liveDurations,
             zone = zone,
-            today = today,
-            activeSessionId = tracking?.sessionId,
+            policy = policy,
             minSessionDurationMs = repo.minSessionDurationMs
         )
     }
-    val taskTotals = remember(report) { report.taskInsights.associate { it.taskId to it.totalMs } }
+
+    val report = remember(
+        tasks, sessions, intervals, zone, today, policy, activeTrackers, liveDurations, repo.minSessionDurationMs
+    ) {
+        buildInsightsReport(
+            tasks = tasks,
+            sessions = sessions,
+            intervals = intervals,
+            zone = zone,
+            today = today,
+            policy = policy,
+            activeTrackers = activeTrackers,
+            liveDurationsBySession = liveDurations,
+            minSessionDurationMs = repo.minSessionDurationMs
+        )
+    }
+
+    val availableTasksForCsv = remember(report) {
+        report.taskInsights.map { it.normalizedName to it.title }
+    }
 
     val backup = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -124,14 +158,19 @@ fun InsightsScreen(repo: TrackerRepository, onBack: () -> Unit) {
     val restore = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri -> if (uri != null) pendingRestore = uri }
-    val launcher = rememberLauncherForActivityResult(
+
+    val csvLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/csv")
     ) { uri ->
-        if (uri != null) {
+        val opts = pendingCsvOptions
+        pendingCsvOptions = null
+        if (uri != null && opts != null) {
             scope.launch {
                 try {
-                    withContext(Dispatchers.IO) { exportCsv(context, repo, uri) }
-                    feedback = "CSV saved"
+                    withContext(Dispatchers.IO) {
+                        exportGroupedCsv(context, repo, uri, opts, zone)
+                    }
+                    feedback = "CSV saved (${opts.dateCalendar.label})"
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -141,8 +180,39 @@ fun InsightsScreen(repo: TrackerRepository, onBack: () -> Unit) {
         }
     }
 
+    if (showCsvDialog) {
+        CsvExportDialog(
+            resolvedSessions = resolvedSessions,
+            availableTasks = availableTasksForCsv,
+            today = today,
+            onDismiss = { showCsvDialog = false },
+            onConfirmExport = { opts ->
+                showCsvDialog = false
+                pendingCsvOptions = opts
+                val rangeTag = if (opts.dateCalendar == CsvDateCalendar.Shamsi) {
+                    "${JalaliDate.fromGregorian(opts.startDate).formatIso()}_to_${JalaliDate.fromGregorian(opts.endDate).formatIso()}"
+                } else {
+                    "${opts.startDate}_to_${opts.endDate}"
+                }
+                val suffix = if (opts.selectedNormalizedTasks.size == 1) {
+                    val label = availableTasksForCsv
+                        .firstOrNull { it.first == opts.selectedNormalizedTasks.first() }
+                        ?.second
+                        ?.replace(Regex("[^A-Za-z0-9_-]+"), "_")
+                        ?.take(20)
+                        ?: "job"
+                    "$label-$rangeTag"
+                } else {
+                    rangeTag
+                }
+                csvLauncher.launch("TTApp-$suffix.csv")
+            }
+        )
+    }
+
     if (pendingRestore != null) AlertDialog(
         onDismissRequest = { pendingRestore = null },
+        containerColor = p.surface,
         title = { Text("Replace local data?") },
         text = { Text("Restoring this backup permanently replaces existing tasks and history. Export a backup first if needed.") },
         confirmButton = {
@@ -160,15 +230,35 @@ fun InsightsScreen(repo: TrackerRepository, onBack: () -> Unit) {
                         feedback = "Restore failed: " + e.message
                     }
                 }
-            }) { Text("Replace data") }
+            }) { Text("Replace data", color = MaterialTheme.colorScheme.error) }
         },
-        dismissButton = { TextButton(onClick = { pendingRestore = null }) { Text("Cancel") } }
+        dismissButton = { TextButton(onClick = { pendingRestore = null }) { Text("Cancel", color = p.muted) } }
     )
 
     Column(Modifier.fillMaxSize()) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back to Home", tint = Cyan) }
-            Text("Insights", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back to Home", tint = p.accent)
+            }
+            Text(
+                "Insights",
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Bold,
+                color = p.softWhite,
+                modifier = Modifier.weight(1f)
+            )
+            FilledTonalButton(
+                onClick = { showCsvDialog = true },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = p.accentSurface,
+                    contentColor = p.accent
+                )
+            ) {
+                Icon(Icons.Rounded.FileDownload, null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("CSV", style = MaterialTheme.typography.labelMedium)
+            }
         }
         Spacer(Modifier.height(8.dp))
 
@@ -186,8 +276,8 @@ fun InsightsScreen(repo: TrackerRepository, onBack: () -> Unit) {
             item {
                 Surface(
                     shape = RoundedCornerShape(18.dp),
-                    color = Graphite,
-                    border = BorderStroke(1.dp, Cyan.copy(alpha = .5f)),
+                    color = p.surface,
+                    border = BorderStroke(1.dp, p.accent.copy(alpha = .45f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -203,26 +293,31 @@ fun InsightsScreen(repo: TrackerRepository, onBack: () -> Unit) {
 
             item {
                 Spacer(Modifier.height(4.dp))
-                Text("Hours by task", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text(
+                    "Hours by job (normalized)",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = p.softWhite
+                )
             }
 
             if (report.taskInsights.isEmpty()) {
                 item {
                     Text(
-                        "No tracked tasks (1 min or longer) yet.",
-                        color = Muted,
+                        "No tracked jobs (1 min or longer) yet.",
+                        color = p.muted,
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
             } else {
-                items(report.taskInsights, key = { "task-${it.taskId}" }) { insight ->
+                items(report.taskInsights, key = { "task-${it.normalizedName}" }) { insight ->
                     TaskInsightCard(insight)
                 }
             }
 
             item {
                 Spacer(Modifier.height(6.dp))
-                Text("Breakdown by period", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                Text("Breakdown by period", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = p.softWhite)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     InsightPeriod.entries.forEach { period ->
@@ -237,7 +332,7 @@ fun InsightsScreen(repo: TrackerRepository, onBack: () -> Unit) {
 
             if (activeSummaries.isEmpty()) {
                 item {
-                    Text("No entries in this view yet.", color = Muted, style = MaterialTheme.typography.bodyMedium)
+                    Text("No entries in this view yet.", color = p.muted, style = MaterialTheme.typography.bodyMedium)
                 }
             } else {
                 items(activeSummaries, key = { "${selectedPeriod.name}-${it.key}" }) { summary ->
@@ -246,44 +341,65 @@ fun InsightsScreen(repo: TrackerRepository, onBack: () -> Unit) {
             }
 
             if (projects.isNotEmpty()) {
+                val taskTotalsById = resolvedSessions.groupBy { it.task.id }
+                    .mapValues { (_, list) -> list.sumOf { it.durationMs } }
                 item {
                     Spacer(Modifier.height(6.dp))
-                    Text("Projects", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Text("Projects", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = p.softWhite)
                 }
                 items(projects, key = { "project-${it.id}" }) { project ->
                     val ids = tasks.filter { it.projectId == project.id }.map { it.id }.toSet()
                     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                        Text(project.name, modifier = Modifier.weight(1f))
-                        Text(formatHours(ids.sumOf { taskTotals[it] ?: 0L }), color = Cyan, fontWeight = FontWeight.Medium)
+                        Text(project.name, modifier = Modifier.weight(1f), color = p.softWhite)
+                        Text(
+                            formatHours(ids.sumOf { taskTotalsById[it] ?: 0L }),
+                            color = p.accent,
+                            fontWeight = FontWeight.Medium
+                        )
                     }
                 }
             }
 
             item {
-                HorizontalDivider(Modifier.padding(vertical = 6.dp), color = Cyan.copy(alpha = .2f))
-                Text("Export & backup", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                HorizontalDivider(Modifier.padding(vertical = 6.dp), color = p.subtleBorder)
+                Text("Export & backup", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = p.softWhite)
                 Spacer(Modifier.height(10.dp))
-                Button(onClick = { launcher.launch("TTApp-sessions.csv") }) {
-                    Text("Export sessions (CSV)")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { showCsvDialog = true },
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Rounded.FileDownload, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Export CSV report")
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { backup.launch("TTApp-backup.json") }) {
-                        Text("Backup")
+                    OutlinedButton(
+                        onClick = { backup.launch("TTApp-backup-${today}.json") },
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, p.subtleBorder)
+                    ) {
+                        Text("Backup JSON", color = p.softWhite)
                     }
-                    OutlinedButton(onClick = { restore.launch(arrayOf("application/json", "*/*")) }) {
-                        Text("Restore")
+                    OutlinedButton(
+                        onClick = { restore.launch(arrayOf("application/json", "*/*")) },
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, p.subtleBorder)
+                    ) {
+                        Text("Restore JSON", color = p.softWhite)
                     }
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "Restore replaces local data. Running sessions resume paused.",
+                    "Workday cutoff: ${policy.formatCutoff()} · Supports Gregorian & Shamsi CSV.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Muted
+                    color = p.muted
                 )
                 if (feedback.isNotBlank()) {
                     Spacer(Modifier.height(6.dp))
-                    Text(feedback, color = Cyan)
+                    Text(feedback, color = p.accent)
                 }
             }
         }
@@ -292,24 +408,26 @@ fun InsightsScreen(repo: TrackerRepository, onBack: () -> Unit) {
 
 @Composable
 private fun SummaryStat(label: String, value: String, highlight: Boolean, modifier: Modifier = Modifier) {
+    val p = TTColors.palette
     Column(modifier) {
-        Text(label, style = MaterialTheme.typography.labelMedium, color = Muted)
+        Text(label, style = MaterialTheme.typography.labelMedium, color = p.muted)
         Spacer(Modifier.height(4.dp))
         Text(
             value,
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold,
-            color = if (highlight) Cyan else SoftWhite
+            color = if (highlight) p.accent else p.softWhite
         )
     }
 }
 
 @Composable
 private fun TaskInsightCard(insight: TaskHoursInsight) {
+    val p = TTColors.palette
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = Graphite,
-        border = BorderStroke(1.dp, Cyan.copy(alpha = .35f)),
+        color = p.surface,
+        border = BorderStroke(1.dp, p.subtleBorder),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(Modifier.padding(14.dp)) {
@@ -318,13 +436,14 @@ private fun TaskInsightCard(insight: TaskHoursInsight) {
                     insight.title,
                     modifier = Modifier.weight(1f),
                     fontWeight = FontWeight.SemiBold,
+                    color = p.softWhite,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
                     formatHours(insight.totalMs),
-                    color = Cyan,
+                    color = p.accent,
                     fontWeight = FontWeight.Bold
                 )
             }
@@ -334,7 +453,7 @@ private fun TaskInsightCard(insight: TaskHoursInsight) {
                 MetricCell("Monthly", formatHours(insight.monthlyMs), Modifier.weight(1f))
                 MetricCell("Yearly", formatHours(insight.yearlyMs), Modifier.weight(1f))
             }
-            HorizontalDivider(Modifier.padding(vertical = 8.dp), color = Cyan.copy(alpha = .18f))
+            HorizontalDivider(Modifier.padding(vertical = 8.dp), color = p.subtleBorder)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 MetricCell("Avg / day (${insight.activeDays}d)", formatHours(insight.avgPerDayMs), Modifier.weight(1f))
                 MetricCell("Avg / session (${insight.sessionCount}x)", formatHours(insight.avgPerSessionMs), Modifier.weight(1f))
@@ -345,24 +464,26 @@ private fun TaskInsightCard(insight: TaskHoursInsight) {
 
 @Composable
 private fun MetricCell(label: String, value: String, modifier: Modifier = Modifier) {
+    val p = TTColors.palette
     Column(modifier) {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = Muted)
-        Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = SoftWhite)
+        Text(label, style = MaterialTheme.typography.labelSmall, color = p.muted)
+        Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = p.softWhite)
     }
 }
 
 @Composable
 private fun PeriodSummaryCard(summary: PeriodSummary) {
+    val p = TTColors.palette
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = Graphite,
-        border = BorderStroke(1.dp, Cyan.copy(alpha = .25f)),
+        color = p.surface,
+        border = BorderStroke(1.dp, p.subtleBorder),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(summary.label, modifier = Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
-                Text(formatHours(summary.totalMs), color = Cyan, fontWeight = FontWeight.Bold)
+                Text(summary.label, modifier = Modifier.weight(1f), fontWeight = FontWeight.SemiBold, color = p.softWhite)
+                Text(formatHours(summary.totalMs), color = p.accent, fontWeight = FontWeight.Bold)
             }
             Spacer(Modifier.height(6.dp))
             summary.tasks.forEach { entry ->
@@ -370,12 +491,12 @@ private fun PeriodSummaryCard(summary: PeriodSummary) {
                     Text(
                         entry.title,
                         modifier = Modifier.weight(1f),
-                        color = Muted,
+                        color = p.muted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Spacer(Modifier.width(8.dp))
-                    Text(formatHours(entry.durationMs), color = SoftWhite)
+                    Text(formatHours(entry.durationMs), color = p.softWhite)
                 }
             }
         }

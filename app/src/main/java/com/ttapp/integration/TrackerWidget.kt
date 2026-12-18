@@ -39,13 +39,17 @@ class TrackerWidget : AppWidgetProvider() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val repo = (context.applicationContext as TTApplication).repository
+                val primary = repo.dao.allActiveTrackers().firstOrNull()
                 when (intent.action) {
                     ACTION_TOGGLE -> {
-                        val state = repo.dao.tracking()
-                        if (state?.running == true) repo.pause()
-                        else if (state?.taskId != null) repo.start(state.taskId)
+                        if (primary != null) {
+                            if (primary.running) repo.pause(primary.id)
+                            else repo.resume(primary.id)
+                        }
                     }
-                    ACTION_STOP -> repo.stop()
+                    ACTION_STOP -> {
+                        if (primary != null) repo.stop(primary.id)
+                    }
                     ACTION_CHECK -> {
                         TrackerNotification.showElapsed(context)
                         return@launch
@@ -63,19 +67,25 @@ class TrackerWidget : AppWidgetProvider() {
         const val ACTION_CHECK = "com.ttapp.CHECK"
 
         fun pending(context: Context, action: String, requestCode: Int): PendingIntent =
-            PendingIntent.getBroadcast(context, requestCode,
+            PendingIntent.getBroadcast(
+                context, requestCode,
                 Intent(context, TrackerWidget::class.java).setAction(action),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
 
         suspend fun refresh(context: Context) {
             val repo = (context.applicationContext as TTApplication).repository
-            val state = repo.dao.tracking()
-            val title = state?.taskId?.let { repo.dao.task(it)?.title } ?: "No active task"
-            val sessionStart = state?.sessionId?.let { repo.dao.session(it)?.startedAt }
-            val started = if (state?.running == true)
+            val trackers = repo.dao.allActiveTrackers()
+            val primary = trackers.firstOrNull()
+            val extra = (trackers.size - 1).coerceAtLeast(0)
+            val baseTitle = primary?.taskId?.let { repo.dao.task(it)?.title } ?: "No active task"
+            val title = if (extra > 0) "$baseTitle (+$extra)" else baseTitle
+            val sessionStart = primary?.sessionId?.let { repo.dao.session(it)?.startedAt }
+            val started = if (primary?.running == true)
                 "Started " + DateFormat.getTimeInstance(DateFormat.SHORT)
-                    .format(Date(sessionStart ?: state.startWallMs))
-            else if (state?.taskId != null) "Paused" else "Ready"
+                    .format(Date(sessionStart ?: primary.startWallMs))
+            else if (primary != null) "Paused" else "Ready"
+
             val manager = AppWidgetManager.getInstance(context)
             val component = ComponentName(context, TrackerWidget::class.java)
             val ids = manager.getAppWidgetIds(component)
@@ -91,16 +101,24 @@ class TrackerWidget : AppWidgetProvider() {
                 view.setViewVisibility(R.id.widget_start, if (compact) View.GONE else View.VISIBLE)
                 view.setTextViewText(R.id.widget_title, title)
                 view.setTextViewText(R.id.widget_start, started)
-                view.setTextViewText(R.id.widget_toggle,
-                    if (state?.running == true) "Pause" else "Resume")
+                view.setTextViewText(
+                    R.id.widget_toggle,
+                    if (primary?.running == true) "Pause" else "Resume"
+                )
                 view.setOnClickPendingIntent(R.id.widget_toggle, pending(context, ACTION_TOGGLE, 1))
                 view.setOnClickPendingIntent(R.id.widget_stop, pending(context, ACTION_STOP, 2))
                 view.setOnClickPendingIntent(R.id.widget_check, pending(context, ACTION_CHECK, 3))
-                view.setOnClickPendingIntent(R.id.widget_title, PendingIntent.getActivity(
-                    context, 0, Intent(context, MainActivity::class.java),
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
-                view.setViewVisibility(R.id.widget_controls,
-                    if (state?.taskId == null) View.GONE else View.VISIBLE)
+                view.setOnClickPendingIntent(
+                    R.id.widget_title,
+                    PendingIntent.getActivity(
+                        context, 0, Intent(context, MainActivity::class.java),
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                    )
+                )
+                view.setViewVisibility(
+                    R.id.widget_controls,
+                    if (primary == null) View.GONE else View.VISIBLE
+                )
                 manager.updateAppWidget(id, view)
             }
         }
