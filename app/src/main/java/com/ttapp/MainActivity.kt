@@ -30,6 +30,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalAccessibilityManager
 import androidx.compose.ui.platform.LocalContext
@@ -56,13 +57,27 @@ import java.util.Locale
 
 private val HOME_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
 
+private const val UI_PREFS_NAME = "ttapp_ui_prefs"
+private const val KEY_THEME_ID = "theme_id"
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val uiPrefs = getSharedPreferences(UI_PREFS_NAME, MODE_PRIVATE)
+        val cachedThemeId = uiPrefs.getString(KEY_THEME_ID, TTThemeId.CYAN.id)
+            ?.ifBlank { TTThemeId.CYAN.id } ?: TTThemeId.CYAN.id
+        window.decorView.setBackgroundColor(paletteFor(TTThemeId.fromId(cachedThemeId)).background.toArgb())
+
         val repository = (application as TTApplication).repository
         setContent {
-            val themeRaw by repository.appThemeId.collectAsStateWithLifecycle(initialValue = "CYAN")
+            val themeRaw by repository.appThemeId.collectAsStateWithLifecycle(initialValue = cachedThemeId)
             val currentTheme = TTThemeId.fromId(themeRaw)
+            LaunchedEffect(currentTheme) {
+                if (uiPrefs.getString(KEY_THEME_ID, null) != currentTheme.id) {
+                    uiPrefs.edit().putString(KEY_THEME_ID, currentTheme.id).apply()
+                }
+                window.decorView.setBackgroundColor(paletteFor(currentTheme).background.toArgb())
+            }
             TTTheme(themeId = currentTheme) {
                 TTApp(repository, currentTheme = currentTheme)
             }
