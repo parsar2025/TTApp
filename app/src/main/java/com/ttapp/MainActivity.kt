@@ -664,24 +664,30 @@ fun TTApp(repo: TrackerRepository, currentTheme: TTThemeId = TTThemeId.CYAN) {
                             }
                         },
                         label = "active-timer-flip"
-                    ) { _ ->
+                    ) { targetTrackerId ->
+                        val isTargetLocked = targetTrackerId != -1L
+                        val isTargetCurrent = targetTrackerId == (focusedTracker?.id ?: -1L)
+                        val targetTracker = if (isTargetLocked) activeTrackers.firstOrNull { it.id == targetTrackerId } else null
+                        val displayedTitle = if (isTargetCurrent) title else targetTracker?.let { tasksById[it.taskId]?.title } ?: title
+                        val displayedDesc = if (isTargetCurrent) description else targetTracker?.let { sessionsById[it.sessionId]?.notes } ?: description
+
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedTextField(
-                                value = title,
-                                onValueChange = { if (!isNameLocked) { title = it; draftTaskId = null } },
-                                readOnly = isNameLocked,
+                                value = displayedTitle,
+                                onValueChange = { if (!isTargetLocked && isTargetCurrent) { title = it; draftTaskId = null } },
+                                readOnly = isTargetLocked,
                                 modifier = Modifier.fillMaxWidth(),
                                 singleLine = true,
                                 label = {
-                                    Text(if (isNameLocked) "Task / Job (active)" else "What are you working on?")
+                                    Text(if (isTargetLocked) "Task / Job (active)" else "What are you working on?")
                                 },
-                                trailingIcon = if (isNameLocked) {
+                                trailingIcon = if (isTargetLocked) {
                                     { Icon(Icons.Rounded.Lock, "Task name locked", tint = Muted, modifier = Modifier.size(18.dp)) }
                                 } else null
                             )
 
                             // Compact single-row horizontal suggestions (preserves most-used without forcing scroll!)
-                            if (!isNameLocked) {
+                            if (!isTargetLocked) {
                                 val topSuggestions = suggestions.take(6)
                                 val exactSingleMatch = topSuggestions.size == 1 &&
                                     topSuggestions.first().title.equals(title.trim(), ignoreCase = true)
@@ -721,14 +727,14 @@ fun TTApp(repo: TrackerRepository, currentTheme: TTThemeId = TTThemeId.CYAN) {
                             }
 
                             OutlinedTextField(
-                                value = description,
-                                onValueChange = { description = it },
+                                value = displayedDesc,
+                                onValueChange = { if (isTargetCurrent) description = it },
                                 modifier = Modifier.fillMaxWidth(),
                                 minLines = 2,
                                 maxLines = 2,
                                 label = {
                                     Text(
-                                        if (descriptionSaveState.isNotEmpty())
+                                        if (isTargetCurrent && descriptionSaveState.isNotEmpty())
                                             "Session description · $descriptionSaveState"
                                         else "Session description (optional)"
                                     )
