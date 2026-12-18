@@ -70,6 +70,7 @@ class StopwatchScreenTest {
                 assertEquals(0, repo.dao.allActiveTrackers().size)
             }
         } finally {
+            compose.activityRule.scenario.close()
             db.close()
         }
     }
@@ -101,6 +102,7 @@ class StopwatchScreenTest {
                 assertEquals(2, repo.dao.allActiveTrackers().count { it.running })
             }
         } finally {
+            compose.activityRule.scenario.close()
             db.close()
         }
     }
@@ -130,6 +132,7 @@ class StopwatchScreenTest {
                 assertEquals(0, repo.dao.allIntervals().size)
             }
         } finally {
+            compose.activityRule.scenario.close()
             db.close()
         }
     }
@@ -159,9 +162,10 @@ class StopwatchScreenTest {
             waitForText("Total (2 sessions)")
 
             compose.onNodeWithContentDescription("Insights").performClick()
-            waitForText("Hours by task (normalized)")
+            waitForText("Hours by job (normalized)")
             waitForText("1.50 h")
         } finally {
+            compose.activityRule.scenario.close()
             db.close()
         }
     }

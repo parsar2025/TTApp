@@ -93,6 +93,8 @@ fun TTApp(repo: TrackerRepository, currentTheme: TTThemeId = TTThemeId.CYAN) {
     val allSessions by repo.sessions.collectAsStateWithLifecycle(initialValue = emptyList())
     val savedIntervals by repo.intervals.collectAsStateWithLifecycle(initialValue = emptyList())
     val activeTrackers by repo.activeTrackers.collectAsStateWithLifecycle(initialValue = emptyList())
+    // Keep top-bar chip order stable (creation order by id) so tapping a chip highlights it without jumping positions.
+    val orderedActiveTrackers = remember(activeTrackers) { activeTrackers.sortedBy { it.id } }
     val policy by repo.workdayPolicy.collectAsStateWithLifecycle(initialValue = WorkdayPolicy())
     val labels by repo.dao.labels().collectAsStateWithLifecycle(initialValue = emptyList())
     val projects by repo.dao.projects().collectAsStateWithLifecycle(initialValue = emptyList())
@@ -265,10 +267,16 @@ fun TTApp(repo: TrackerRepository, currentTheme: TTThemeId = TTThemeId.CYAN) {
         }
     }
 
-    fun switchToTracker(tracker: ActiveTrackerEntity, direction: Int = 1) {
+    fun switchToTracker(tracker: ActiveTrackerEntity, direction: Int? = null) {
+        val currentIdx = orderedActiveTrackers.indexOfFirst { it.id == focusedTracker?.id }
+        val targetIdx = orderedActiveTrackers.indexOfFirst { it.id == tracker.id }
+        val resolvedDirection = direction ?: when {
+            currentIdx >= 0 && targetIdx >= 0 && targetIdx < currentIdx -> -1
+            else -> 1
+        }
         scope.launch {
             flushCurrentDescription()
-            slideDirection = direction
+            slideDirection = resolvedDirection
             newMode = false
             draftTaskId = null
             focusedTrackerId = tracker.id
@@ -278,10 +286,10 @@ fun TTApp(repo: TrackerRepository, currentTheme: TTThemeId = TTThemeId.CYAN) {
     }
 
     fun cycleTracker(delta: Int) {
-        if (activeTrackers.size < 2) return
-        val currentIdx = activeTrackers.indexOfFirst { it.id == focusedTracker?.id }.coerceAtLeast(0)
-        val nextIdx = (currentIdx + delta + activeTrackers.size) % activeTrackers.size
-        switchToTracker(activeTrackers[nextIdx], direction = if (delta >= 0) 1 else -1)
+        if (orderedActiveTrackers.size < 2) return
+        val currentIdx = orderedActiveTrackers.indexOfFirst { it.id == focusedTracker?.id }.coerceAtLeast(0)
+        val nextIdx = (currentIdx + delta + orderedActiveTrackers.size) % orderedActiveTrackers.size
+        switchToTracker(orderedActiveTrackers[nextIdx], direction = if (delta >= 0) 1 else -1)
     }
 
     // Modals
@@ -580,13 +588,13 @@ fun TTApp(repo: TrackerRepository, currentTheme: TTThemeId = TTThemeId.CYAN) {
                 }
 
                 // Active simultaneous timers strip + swipe-to-flip switcher
-                if (activeTrackers.isNotEmpty()) {
+                if (orderedActiveTrackers.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (activeTrackers.size > 1) {
+                        if (orderedActiveTrackers.size > 1) {
                             IconButton(
                                 onClick = { cycleTracker(-1) },
                                 modifier = Modifier.size(28.dp)
@@ -600,7 +608,7 @@ fun TTApp(repo: TrackerRepository, currentTheme: TTThemeId = TTThemeId.CYAN) {
                                 .horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            activeTrackers.forEach { tr ->
+                            orderedActiveTrackers.forEach { tr ->
                                 val trTitle = tasksById[tr.taskId]?.title ?: "Task"
                                 val isFocused = focusedTracker?.id == tr.id
                                 FilterChip(
@@ -637,7 +645,7 @@ fun TTApp(repo: TrackerRepository, currentTheme: TTThemeId = TTThemeId.CYAN) {
                                 )
                             }
                         }
-                        if (activeTrackers.size > 1) {
+                        if (orderedActiveTrackers.size > 1) {
                             IconButton(
                                 onClick = { cycleTracker(1) },
                                 modifier = Modifier.size(28.dp)
