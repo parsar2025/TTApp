@@ -114,9 +114,33 @@ cd C:\Users\ASUS\Documents\Code\TTApp
 
 The debug APK is written to `app/build/outputs/apk/debug/app-debug.apk`.
 
-### Optional: Installing the Local LLM Model (`.litertlm`)
+### Optional: Setting Up the On-Device LLM (`.litertlm`)
 
-Models are kept outside the APK in app external storage (`/sdcard/Android/data/com.ttapp.timetracker/files/models/`) so app updates stay small and 100% offline. Download `Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm` (~328 MB) from `litert-community/Qwen3-0.6B` and either import it via **Local AI Insights → Import** or push it via ADB.
+TTApp's statistical **`PatternEngine`** works out of the box with zero model download. To unlock the 1-tap offline **Daily Brief**, **Focus Audit**, and **Habit Review** cards powered by **Google LiteRT-LM (`0.19.1`)**, download a `.litertlm` model (kept outside the APK so app updates stay small and 100% private).
+
+#### Recommended Models
+
+| Model | Size | Notes | Direct Link |
+| :--- | :---: | :--- | :--- |
+| **Qwen3-0.6B (INT4 Dynamic)** *(Recommended default)* | ~328 MB | Ungated, fast on Snapdragon GPU/CPU, best size-to-speed balance | [Download `.litertlm`](https://huggingface.co/litert-community/Qwen3-0.6B/resolve/main/Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm) |
+| **Qwen3-0.6B (INT8)** *(Higher precision)* | ~586 MB | Ungated, slightly cleaner phrasing, moderate RAM usage | [Download `.litertlm`](https://huggingface.co/litert-community/Qwen3-0.6B/resolve/main/Qwen3-0.6B.litertlm) |
+| **Qwen3-1.7B (INT4)** *(Stronger reasoning)* | ~1.1 GB | Ungated, recommended for 8 GB+ RAM flagships | [Model Repo](https://huggingface.co/litert-community/Qwen3-1.7B) |
+| **Gemma 3 1B IT (LiteRT-LM)** | ~530 MB | Requires accepting the Hugging Face license first | [Model Repo](https://huggingface.co/litert-community/Gemma3-1B-IT) |
+
+#### Setup Steps
+
+**Option 1 — Directly on your phone (easiest):**
+1. Download one of the `.litertlm` files above to your phone's **Downloads** folder.
+2. Open **TTApp → Home → `✦` (Local AI Insights)**.
+3. Tap **Import** (or **Swap**), select the downloaded `.litertlm` file, and wait a few seconds for it to copy into TTApp's private storage.
+4. Select **Daily Brief**, **Focus Audit**, or **Habit Review** and tap **Generate**.
+
+**Option 2 — Push from a PC via ADB:**
+```powershell
+adb shell mkdir -p /sdcard/Android/data/com.ttapp.timetracker/files/models
+adb push Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm /sdcard/Android/data/com.ttapp.timetracker/files/models/
+```
+Then open **Home → `✦`** and tap the top-right **Refresh** icon if the screen was already open.
 
 ---
 
