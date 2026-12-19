@@ -6,6 +6,14 @@ TTApp records **when** work starts, pauses, resumes, and stops—not a stream of
 
 > **Start working → Forget the app → Check elapsed time on demand → Pause or stop → Learn your patterns locally.**
 
+## Download (No Build Required)
+
+Download the latest ready-to-install Android APK directly from the **Releases** section on the right sidebar (or [**Latest Release**](../../releases/latest)):
+
+1. Open **Releases → Latest** on your Android phone and download **`TTApp-v0.3.0-ai.apk`**.
+2. Tap the downloaded APK to install (allow *"Install unknown apps"* if prompted).
+3. *(Optional)* For on-device AI briefs, download a `.litertlm` model (e.g. `Qwen3-0.6B_dynamic_wi4b32_afp32.litertlm`, ~328 MB) and import it via **Home → `✦` → Import**.
+
 ---
 
 ## Screenshots
